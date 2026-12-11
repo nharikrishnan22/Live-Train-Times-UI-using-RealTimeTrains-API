@@ -223,8 +223,12 @@ def normalize_service_to_train(service, train_id):
     # Only "actual" is a confirmed platform. If it's missing, fall back to
     # "planned" but flag it as an estimate (ignore "forecast" entirely -
     # it's not reliable enough to present as a platform number).
+    # A train that's cancelled here won't use any platform, so show none
+    # (as realtimetrains.co.uk does) rather than its old planned one.
     platform_estimated = False
-    if platform_actual:
+    if is_cancelled:
+        platform = "—"
+    elif platform_actual:
         platform = platform_actual
     elif platform_planned:
         platform = platform_planned

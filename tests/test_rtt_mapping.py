@@ -58,7 +58,9 @@ class RttMappingTests(unittest.TestCase):
 
         self.assertEqual(train["status"], "Cancelled")
         self.assertEqual(train["expected"], "Cancelled")
-        self.assertEqual(train["platform"], "3")
+        # No platform for a cancelled train, even with a planned one.
+        self.assertEqual(train["platform"], "—")
+        self.assertFalse(train["platformEstimated"])
         self.assertEqual(train["time"], "12:05")
 
     def test_normalize_service_to_train_checks_arrival_block_for_lateness(self):
@@ -520,6 +522,35 @@ class BarnsleyToSheffieldTests(unittest.TestCase):
                     patch.object(app, "fetch_rtt_services", return_value=[service]), \
                     _board_at(hour, minute):
                 self.assertEqual(bool(app.fetch_and_normalize_trains()), shown)
+
+
+class LeedsToSheffieldTests(unittest.TestCase):
+    """P23854 on 2026-12-11 was cancelled Leeds -> Normanton and ran from
+    Wakefield Kirkgate. realtimetrains.co.uk showed no platform on the
+    Leeds board, and platform 2 on the Wakefield Kirkgate board."""
+
+    def test_cancelled_at_boarding_station_shows_no_platform(self):
+        train = normalize_service_to_train(_rtt_service(
+            "P23854", "Sheffield",
+            departure={"scheduleAdvertised": "2026-12-11T22:32:00", "isCancelled": True},
+            platform={"planned": "13B"},
+        ), 1)
+
+        self.assertEqual(train["status"], "Cancelled")
+        self.assertEqual(train["platform"], "—")
+        self.assertFalse(train["platformEstimated"])
+
+    def test_same_train_keeps_platform_where_it_runs(self):
+        train = normalize_service_to_train(_rtt_service(
+            "P23854", "Sheffield",
+            departure={"scheduleAdvertised": "2026-12-11T23:03:00",
+                       "realtimeForecast": "2026-12-11T23:03:00", "isCancelled": False},
+            platform={"planned": "2", "forecast": "2"},
+        ), 1)
+
+        self.assertEqual(train["status"], "On time")
+        self.assertEqual(train["platform"], "2")
+        self.assertTrue(train["platformEstimated"])
 
 
 if __name__ == "__main__":
