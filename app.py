@@ -121,6 +121,23 @@ def parse_datetime(value):
         return None
 
 
+def _lateness_minutes(block):
+    """Minutes late from an RTT timing block's lateness figure (the
+    passenger-facing "advertised" one, falling back to the internal one),
+    or None if the block carries neither."""
+    if not isinstance(block, dict):
+        return None
+    for field in ("realtimeAdvertisedLateness", "realtimeInternalLateness"):
+        value = block.get(field)
+        if value is None:
+            continue
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
 def normalize_service_to_train(service, train_id):
     """Convert an RTT location service into the existing train payload shape."""
     temporal_data = service.get("temporalData", {}) or {}
@@ -159,6 +176,19 @@ def normalize_service_to_train(service, train_id):
     delay_minutes = 0
     if scheduled_dt and forecast_dt and forecast_dt > scheduled_dt:
         delay_minutes = int((forecast_dt - scheduled_dt).total_seconds() // 60)
+    elif forecast_dt is None:
+        # Some RTT entries report lateness only as a minutes figure, with no
+        # forecast clock time - without this they always read "On time".
+        # Prefer the departure's figure; if the departure has no live data
+        # at all, a late arrival here means a late departure too.
+        lateness_blocks = [primary_block]
+        if primary_block is departure_block:
+            lateness_blocks.append(arrival_block)
+        for block in lateness_blocks:
+            lateness = _lateness_minutes(block)
+            if lateness is not None:
+                delay_minutes = max(lateness, 0)
+                break
 
     if is_cancelled:
         status = "Cancelled"

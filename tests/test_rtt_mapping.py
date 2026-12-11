@@ -286,5 +286,89 @@ class CallingPointTests(unittest.TestCase):
         self.assertIsNone(point["liveTime"])
 
 
+def _rtt_service(identity, destination, departure=None, arrival=None, platform=None, status=None):
+    """An RTT location-board entry shaped like the live data returned for
+    the Sheffield <-> Barnsley boards on 2026-12-11."""
+    temporal = {}
+    if departure is not None:
+        temporal["departure"] = departure
+    if arrival is not None:
+        temporal["arrival"] = arrival
+    if status is not None:
+        temporal["status"] = status
+    return {
+        "temporalData": temporal,
+        "destination": [{"location": {"description": destination}}],
+        "locationMetadata": {"platform": platform or {}},
+        "scheduleMetadata": {
+            "uniqueIdentity": f"gb-nr:{identity}:2026-12-11",
+            "operator": {"code": "NT", "name": "Northern"},
+        },
+    }
+
+
+class BarnsleyToSheffieldTests(unittest.TestCase):
+    """Return trip: board from Barnsley (BNY) to Sheffield (SHF). The app
+    showed 21:39 Nottingham "Exp 21:42" and 22:23 Sheffield "Exp 22:27" at
+    ~21:38 on 2026-12-11; these check the same trains come out the same
+    when RTT reports the delay as a minutes figure instead of a clock time."""
+
+    def test_departure_lateness_figure_without_forecast(self):
+        train = normalize_service_to_train(_rtt_service(
+            "G89806", "Nottingham",
+            departure={"scheduleAdvertised": "2026-12-11T21:39:00",
+                       "realtimeAdvertisedLateness": 3, "isCancelled": False},
+        ), 1)
+
+        self.assertEqual(train["status"], "Delayed")
+        self.assertEqual(train["expected"], "Exp 21:42")
+
+    def test_arrival_lateness_used_when_departure_has_no_live_data(self):
+        train = normalize_service_to_train(_rtt_service(
+            "P23852", "Sheffield",
+            departure={"scheduleAdvertised": "2026-12-11T22:23:00", "isCancelled": False},
+            arrival={"scheduleAdvertised": "2026-12-11T22:22:00",
+                     "realtimeAdvertisedLateness": 4, "isCancelled": False},
+        ), 2)
+
+        self.assertEqual(train["status"], "Delayed")
+        self.assertEqual(train["expected"], "Exp 22:27")
+
+    def test_departure_figure_wins_over_arrival_figure(self):
+        # Made up 2 of 4 minutes while dwelling - the departure is what counts.
+        train = normalize_service_to_train(_rtt_service(
+            "P23852", "Sheffield",
+            departure={"scheduleAdvertised": "2026-12-11T22:23:00",
+                       "realtimeAdvertisedLateness": 2, "isCancelled": False},
+            arrival={"scheduleAdvertised": "2026-12-11T22:22:00",
+                     "realtimeAdvertisedLateness": 4, "isCancelled": False},
+        ), 3)
+
+        self.assertEqual(train["expected"], "Exp 22:25")
+
+    def test_early_or_zero_lateness_is_on_time(self):
+        for lateness in (0, -1):
+            with self.subTest(lateness=lateness):
+                train = normalize_service_to_train(_rtt_service(
+                    "C32098", "Sheffield",
+                    departure={"scheduleAdvertised": "2026-12-11T22:00:00",
+                               "realtimeAdvertisedLateness": lateness, "isCancelled": False},
+                ), 4)
+
+                self.assertEqual(train["status"], "On time")
+                self.assertEqual(train["expected"], "On time")
+
+    def test_forecast_clock_time_still_takes_priority_over_figure(self):
+        # Forecast says on time; a stale lateness figure must not override it.
+        train = normalize_service_to_train(_rtt_service(
+            "C32098", "Sheffield",
+            departure={"scheduleAdvertised": "2026-12-11T22:00:00",
+                       "realtimeForecast": "2026-12-11T22:00:00",
+                       "realtimeAdvertisedLateness": 5, "isCancelled": False},
+        ), 5)
+
+        self.assertEqual(train["expected"], "On time")
+
+
 if __name__ == "__main__":
     unittest.main()
