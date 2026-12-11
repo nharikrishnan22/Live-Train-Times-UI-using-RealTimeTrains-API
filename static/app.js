@@ -181,15 +181,36 @@ const CALLING_POINTS_CACHE_MS = 30_000;
 // Which trains (by trainKey) currently have their calling points panel
 // open, so that state survives the board re-rendering on every update.
 const expandedCallingPoints = new Set();
+// Which collapsed "N stops" groups the user has opened (see groupStateKey),
+// so they stay open across board re-renders instead of snapping shut on the
+// next live update.
+const expandedGroups = new Set();
+// In-flight calling-points requests per service, so overlapping re-renders
+// share one fetch rather than each firing their own.
+const callingPointsInFlight = new Map();
 
 function callingPointsCacheKey(uniqueIdentity) {
   return uniqueIdentity;
 }
 
-function cachedCallingPoints(uniqueIdentity) {
+// Returns cached points if they're still fresh - or, with allowStale, any
+// cached points at all, so an open panel can keep showing the last known
+// stops while a refresh is fetched rather than blanking to "Loading…".
+function cachedCallingPoints(uniqueIdentity, { allowStale = false } = {}) {
   const cached = callingPointsCache.get(callingPointsCacheKey(uniqueIdentity));
-  return cached && Date.now() - cached.fetchedAt < CALLING_POINTS_CACHE_MS
-    ? cached.points : null;
+  if (!cached) return null;
+  if (allowStale || Date.now() - cached.fetchedAt < CALLING_POINTS_CACHE_MS) {
+    return cached.points;
+  }
+  return null;
+}
+
+// Identifies a collapsed group across re-renders. Keyed by the group's first
+// stop rather than its full range, so an "already departed" group stays open
+// as it grows while the train moves along.
+function groupStateKey(trainKeyStr, kind, groupPoints) {
+  const first = groupPoints[0];
+  return `${trainKeyStr}::${kind}::${first ? first.station : ""}`;
 }
 
 // Appends a collapsed "+N stops" toggle row. `forceCollapse` is used for the
@@ -204,7 +225,7 @@ function cachedCallingPoints(uniqueIdentity) {
 // toggle, in the *same* top-level list, rather than in a nested sub-list -
 // so they land on the same connecting line as every other stop instead of
 // floating off to the right in their own indented rail.
-function appendCollapsedGroup(listEl, groupPoints, { forceCollapse = false, suffix = "", onToggle } = {}) {
+function appendCollapsedGroup(listEl, groupPoints, { forceCollapse = false, suffix = "", onToggle, stateKey } = {}) {
   if (!groupPoints.length) return null;
 
   if (!forceCollapse && groupPoints.length === 1) {
@@ -237,9 +258,9 @@ function appendCollapsedGroup(listEl, groupPoints, { forceCollapse = false, suff
   listEl.appendChild(groupLi);
 
   let expandedRows = [];
-  toggle.addEventListener("click", () => {
-    const willOpen = expandedRows.length === 0;
-    if (willOpen) {
+  const setOpen = (open) => {
+    if (open === expandedRows.length > 0) return;
+    if (open) {
       let anchor = groupLi;
       groupPoints.forEach((gp) => {
         const li = buildCallingPointLi(gp);
@@ -255,9 +276,22 @@ function appendCollapsedGroup(listEl, groupPoints, { forceCollapse = false, suff
       groupLi.classList.remove("is-open");
       toggle.textContent = closedText;
     }
+  };
+
+  toggle.addEventListener("click", () => {
+    const willOpen = expandedRows.length === 0;
+    setOpen(willOpen);
+    if (stateKey) {
+      if (willOpen) expandedGroups.add(stateKey);
+      else expandedGroups.delete(stateKey);
+    }
     // Recalculate progress line dynamically when expanding/collapsing
     if (onToggle) onToggle();
   });
+
+  // Restore a group the user had opened before this re-render. The caller
+  // draws the progress line after all segments are appended, so no onToggle.
+  if (stateKey && expandedGroups.has(stateKey)) setOpen(true);
 
   return groupLi;
 }
@@ -558,7 +592,7 @@ function applyProgressLineColor(listEl, points, startIdx) {
   });
 }
 
-function renderCallingPointsList(listEl, points) {
+function renderCallingPointsList(listEl, points, trainKeyStr = "") {
   listEl.innerHTML = "";
   if (!points || points.length === 0) {
     const empty = document.createElement("li");
@@ -606,6 +640,7 @@ function renderCallingPointsList(listEl, points) {
       appendCollapsedGroup(listEl, seg.points, {
         forceCollapse: seg.kind === "edge",
         onToggle: refreshProgressLine,
+        stateKey: trainKeyStr ? groupStateKey(trainKeyStr, seg.kind, seg.points) : null,
       });
     }
   });
@@ -617,13 +652,20 @@ async function loadCallingPoints(uniqueIdentity) {
   const cacheKey = callingPointsCacheKey(uniqueIdentity);
   const cached = cachedCallingPoints(uniqueIdentity);
   if (cached) return cached;
-  const res = await fetch(`/api/calling-points/${encodeURIComponent(uniqueIdentity)}`);
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error((data && data.error) || "Couldn't load calling points.");
-  }
-  callingPointsCache.set(cacheKey, { points: data.points || [], fetchedAt: Date.now() });
-  return data.points || [];
+  if (callingPointsInFlight.has(cacheKey)) return callingPointsInFlight.get(cacheKey);
+
+  const request = (async () => {
+    const res = await fetch(`/api/calling-points/${encodeURIComponent(uniqueIdentity)}`);
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error((data && data.error) || "Couldn't load calling points.");
+    }
+    callingPointsCache.set(cacheKey, { points: data.points || [], fetchedAt: Date.now() });
+    return data.points || [];
+  })().finally(() => callingPointsInFlight.delete(cacheKey));
+
+  callingPointsInFlight.set(cacheKey, request);
+  return request;
 }
 
 async function openCallingPoints(card, key) {
@@ -644,19 +686,31 @@ async function openCallingPoints(card, key) {
     return;
   }
 
-  const cached = cachedCallingPoints(uniqueIdentity);
-  if (cached) {
+  const fresh = cachedCallingPoints(uniqueIdentity);
+  if (fresh) {
     statusEl.classList.add("hidden");
-    renderCallingPointsList(listEl, cached);
+    renderCallingPointsList(listEl, fresh, key);
     return;
   }
 
-  statusEl.textContent = "Loading calling points…";
-  statusEl.classList.remove("hidden");
-  listEl.innerHTML = "";
+  // On a live re-render the cached stops are usually just past their 30s
+  // freshness window. Keep showing them while the refresh loads - blanking
+  // the list to "Loading…" collapses the panel's height and throws the
+  // page's scroll position back to the top.
+  const stale = cachedCallingPoints(uniqueIdentity, { allowStale: true });
+  if (stale) {
+    statusEl.classList.add("hidden");
+    renderCallingPointsList(listEl, stale, key);
+  } else {
+    statusEl.textContent = "Loading calling points…";
+    statusEl.classList.remove("hidden");
+    listEl.innerHTML = "";
+  }
 
   try {
     const points = await loadCallingPoints(uniqueIdentity);
+    // The user may have closed the panel while this was loading.
+    if (!expandedCallingPoints.has(key)) return;
     // The card may have re-rendered (and this exact node been replaced)
     // while the fetch was in flight - re-look-up the live elements by id
     // rather than trusting the closed-over references are still attached.
@@ -664,8 +718,11 @@ async function openCallingPoints(card, key) {
     const liveList = liveCard ? liveCard.querySelector(".calling-points") : listEl;
     const liveStatus = liveCard ? liveCard.querySelector(".calling-points-status") : statusEl;
     liveStatus.classList.add("hidden");
-    renderCallingPointsList(liveList, points);
+    renderCallingPointsList(liveList, points, key);
   } catch (err) {
+    // A failed background refresh leaves the last known stops in place
+    // rather than swapping them for an error.
+    if (stale) return;
     statusEl.textContent = err.message || "Couldn't load calling points.";
     statusEl.classList.remove("hidden");
   }

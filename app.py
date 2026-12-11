@@ -664,8 +664,11 @@ def on_connect():
         payload = public_payload(trains)
     with refresh_error_lock:
         error = last_refresh_error
-    socketio.emit("train_update", {"trains": payload, "error": error})
-    socketio.emit("route_updated", get_current_route())
+    # Send the current state to the client that just connected only - a bare
+    # socketio.emit broadcasts, which made every open board re-render (and
+    # collapse/reload any open calling points) whenever anyone connected.
+    socketio.emit("train_update", {"trains": payload, "error": error}, room=request.sid)
+    socketio.emit("route_updated", get_current_route(), room=request.sid)
 
 
 @socketio.on("set_route")
