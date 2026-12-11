@@ -662,21 +662,10 @@ body {
   position: relative;
 }
 
-/* Connecting line for the calling-points list. Green while the train is (or
-   was, at the user's boarding station) on time, red if delayed or
-   cancelled, filled down to exactly where the train currently is (see
-   applyProgressLineColor in app.js); falls back to a plain grey while no
-   status has been computed yet. */
-.calling-points::before {
-  content: "";
-  position: absolute;
-  top: 11px;
-  bottom: 11px;
-  left: 2px;
-  width: 4px;
-  background: var(--progress-gradient, var(--border));
-  z-index: 0;
-}
+/* The connecting line, its coloured progress fill and the stop dots are all
+   drawn as real elements by applyProgressLineColor in app.js. The list used
+   to draw its own ::before rail too, which showed up as a second faint line
+   beside the track. */
 
 .calling-point {
   position: relative;
@@ -730,6 +719,12 @@ body {
 .calling-point.cancelled .calling-point-due,
 .calling-point-due.changed {
   color: #f00028;
+}
+
+/* Running early (e.g. due 22:55, now 22:54) isn't a problem - show it in
+   the on-time colour rather than the late red. */
+.calling-point-due.early {
+  color: var(--mint);
 }
 
 .calling-point-times {
@@ -921,3 +916,60 @@ body {
   display: none;
 }
 
+
+/* ---- Narrow screens (phones) ----
+   Below ~520px the time/destination column was squeezed to a few pixels:
+   destinations truncated to "L…", "Platform Est. 10" wrapped over three
+   lines and the operator logo overlapped the text. Move the status row
+   (logo, pill, buttons) onto its own line under the journey details.
+   Scoped to .board-wrap so the 320px-wide mini player window, which has
+   its own compact card layout, is unaffected. */
+@media (max-width: 520px) {
+  .topbar {
+    padding: 14px 16px;
+    gap: 12px;
+  }
+
+  .pip-btn {
+    white-space: nowrap;
+    padding: 8px 12px;
+  }
+
+  .board-wrap .card {
+    gap: 10px;
+    padding: 12px;
+  }
+
+  .board-wrap .card-icon {
+    width: 32px;
+    height: 32px;
+  }
+
+  .board-wrap .card-icon svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .board-wrap .card-row {
+    flex-wrap: wrap;
+    row-gap: 10px;
+  }
+
+  .board-wrap .card-main {
+    flex: 1 1 100%;
+  }
+
+  .board-wrap .card-status {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  /* Push the bell + chevron to the right edge of the status row */
+  .board-wrap .card-status .notify-toggle {
+    margin-left: auto;
+  }
+
+  .board-wrap .operator-logo {
+    height: 24px;
+  }
+}

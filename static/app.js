@@ -386,9 +386,27 @@ function buildCallingPointLi(point) {
   } else {
     due.textContent = point.liveTime || point.expected === "On time" ? "On time" : "—";
   }
-  due.classList.toggle("changed", hasChangedTime);
+  // Only a later time is bad news - an early one (e.g. due 22:55, now 22:54)
+  // gets the on-time colour. If the live value isn't a clock time we can
+  // compare, keep treating the change as a warning.
+  const lateBy = minutesLate(point.time, point.liveTime);
+  const isLate = hasChangedTime && (lateBy == null || lateBy > 0);
+  due.classList.toggle("changed", isLate);
+  due.classList.toggle("early", hasChangedTime && !isLate);
   li._points = [point]; // Store point data directly on the DOM node
   return li;
+}
+
+// Minutes the live time is behind the scheduled one (negative = early), or
+// null if either isn't a clock time. Wraps across midnight.
+function minutesLate(scheduled, live) {
+  const s = timeToMinutes(scheduled);
+  const l = timeToMinutes(extractClockTime(live));
+  if (s == null || l == null) return null;
+  let diff = l - s;
+  if (diff < -12 * 60) diff += 24 * 60;
+  if (diff > 12 * 60) diff -= 24 * 60;
+  return diff;
 }
 
 function getPointMinutes(point) {
