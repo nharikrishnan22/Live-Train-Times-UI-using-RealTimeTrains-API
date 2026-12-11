@@ -84,6 +84,15 @@ function statusClass(status) {
   return "status-on-time";
 }
 
+// Shows a bell button as on (watched) or off.
+function applyWatchState(btn, isWatched) {
+  btn.classList.toggle("active", isWatched);
+  btn.setAttribute("aria-pressed", isWatched ? "true" : "false");
+  btn.title = isWatched
+    ? "Notifications on for this train — tap to turn off"
+    : "Notify me if this train is delayed or cancelled";
+}
+
 // Renders the departure cards into any container element (main page or PiP window)
 function renderTrains(trains, container, isPip = false, errorMessage = null) {
   container.innerHTML = "";
@@ -135,12 +144,7 @@ function renderTrains(trains, container, isPip = false, errorMessage = null) {
 
     const notifyBtn = card.querySelector(".notify-toggle");
     if (notifyBtn) {
-      const isWatched = NotifySettings.watchedIds.has(trainKey(t));
-      notifyBtn.classList.toggle("active", isWatched);
-      notifyBtn.setAttribute("aria-pressed", isWatched ? "true" : "false");
-      notifyBtn.title = isWatched
-        ? "Notifications on for this train — tap to turn off"
-        : "Notify me if this train is delayed or cancelled";
+      applyWatchState(notifyBtn, NotifySettings.watchedIds.has(trainKey(t)));
     }
 
     container.appendChild(card);
@@ -1066,11 +1070,22 @@ async function toggleWatch(id) {
     } else {
       notifyMemory.delete(idKey);
     }
-    await ensurePermission();
   }
 
+  // Flip just this train's bell straight away. Rebuilding the whole board
+  // here made the tap feel laggy, and waiting on the permission prompt first
+  // left the bell unchanged until the prompt was answered.
+  const isWatched = NotifySettings.watchedIds.has(idKey);
+  boardRows.querySelectorAll(".card").forEach((card) => {
+    if (card.dataset.id !== idKey) return;
+    const btn = card.querySelector(".notify-toggle");
+    if (btn) applyWatchState(btn, isWatched);
+  });
   saveNotifyPrefs();
-  renderBoard();
+
+  if (isWatched) {
+    await ensurePermission();
+  }
 }
 
 // --- Notification settings panel wiring ---
