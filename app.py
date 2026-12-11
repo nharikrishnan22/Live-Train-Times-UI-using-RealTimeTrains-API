@@ -51,6 +51,13 @@ RTT_ACCESS_TOKEN_URL = os.getenv(
 RTT_TIME_WINDOW = int(os.getenv("RTT_TIME_WINDOW", "360"))
 RTT_FILTER_DESTINATION = os.getenv("RTT_FILTER_DESTINATION", "LST")
 RTT_TIME_FROM = os.getenv("RTT_TIME_FROM")
+# How far back each board request starts. Without it RTT only returns
+# services timed from "now", so a train that's late leaving - still sitting
+# at the platform after its booked time - silently dropped off the board
+# even though realtimetrains.co.uk still listed it as "At platform".
+# Services that have actually departed are filtered out afterwards (see
+# has_departed), so the lookback never brings back trains you can't catch.
+RTT_LOOKBACK_MINUTES = int(os.getenv("RTT_LOOKBACK_MINUTES", "30"))
 RTT_DETAILED = os.getenv("RTT_DETAILED", "true").lower() == "true"
 RTT_STOPS_URL = os.getenv("RTT_STOPS_URL", f"{RTT_BASE_URL}/data/stops")
 
@@ -253,6 +260,9 @@ def normalize_service_to_train(service, train_id):
         "uniqueIdentity": unique_identity,
         "_scheduled_dt": scheduled_dt,
         "_delay_minutes": delay_minutes,
+        # RTT's live "the train is physically at the platform" flag - see
+        # is_still_on_board().
+        "_at_platform": temporal_data.get("status") == "AT_PLATFORM",
     }
 
 
@@ -303,6 +313,11 @@ def build_rtt_params(now=None):
 
     if RTT_TIME_FROM:
         params["timeFrom"] = RTT_TIME_FROM
+    elif RTT_LOOKBACK_MINUTES > 0:
+        params["timeFrom"] = (now - timedelta(minutes=RTT_LOOKBACK_MINUTES)).strftime("%Y-%m-%dT%H:%M:%S")
+        # Widen the window by the lookback so it still reaches the same
+        # distance into the future as before.
+        params["timeWindow"] = str(RTT_TIME_WINDOW + RTT_LOOKBACK_MINUTES)
     if RTT_DETAILED:
         params["detailed"] = "true"
     return params
@@ -581,12 +596,49 @@ def initialize_route_descriptions():
             current_route["to_description"] = by_code.get(current_route["to"])
 
 
+def has_departed(service):
+    """True once RTT has recorded this service actually leaving the board's
+    station. Used to drop trains brought back by the lookback window that
+    have already gone, matching realtimetrains.co.uk's departure board."""
+    temporal_data = service.get("temporalData", {}) or {}
+    departure_block = temporal_data.get("departure")
+    return isinstance(departure_block, dict) and bool(departure_block.get("realtimeActual"))
+
+
+def _board_now():
+    """The board's notion of "now" - a seam so tests can pin the clock."""
+    return datetime.now()
+
+
+def is_still_on_board(train, now):
+    """Whether a (not recorded as departed) train belongs on the board,
+    matching realtimetrains.co.uk: anything RTT reports as at the platform
+    stays, however late; otherwise a train drops off once its expected
+    departure minute has passed. The lookback window otherwise brings back
+    trains that left without RTT recording it (their forecast stuck in the
+    past) and cancelled trains whose time has gone."""
+    if train.get("_at_platform"):
+        return True
+    expected_dt = train["_scheduled_dt"] + timedelta(minutes=train.get("_delay_minutes") or 0)
+    comparison_now = now
+    if expected_dt.tzinfo is not None and now.tzinfo is None:
+        comparison_now = now.astimezone(expected_dt.tzinfo)
+    elif expected_dt.tzinfo is None and now.tzinfo is not None:
+        comparison_now = now.astimezone().replace(tzinfo=None)
+    # Board times are to the minute, so keep it for the whole of that minute.
+    return expected_dt + timedelta(minutes=1) > comparison_now
+
+
 def fetch_and_normalize_trains():
-    services = fetch_rtt_services()
-    normalized = [
-        normalize_service_to_train(service, idx + 1)
-        for idx, service in enumerate(services[:10])
-    ]
+    now = _board_now()
+    services = [s for s in fetch_rtt_services() if not has_departed(s)]
+    candidates = [normalize_service_to_train(service, 0) for service in services]
+    # Filter before taking the first 10, so gone trains don't use up slots.
+    candidates = [t for t in candidates if is_still_on_board(t, now)]
+    candidates.sort(key=lambda t: t["_scheduled_dt"])
+    normalized = candidates[:10]
+    for idx, train in enumerate(normalized):
+        train["id"] = idx + 1
     for train in normalized:
         if train["status"] == "Cancelled" and train.get("uniqueIdentity"):
             try:
@@ -595,7 +647,6 @@ def fetch_and_normalize_trains():
                 # A detail outage should not prevent the departure board
                 # from updating. Keep the listing destination and retry.
                 pass
-    normalized.sort(key=lambda t: t["_scheduled_dt"])
     return normalized
 
 
