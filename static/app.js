@@ -49,41 +49,6 @@ function renderOperatorBadge(container, train) {
   container.appendChild(img);
 }
 
-function formatJourneyMinutes(minutes) {
-  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
-  return `${minutes} min`;
-}
-
-// "Arr 20:13 · 21 min · 2 stops" under the destination. The arrival time is
-// red when it's later than scheduled. Hidden when the server couldn't work
-// out an arrival (cancelled, lookup failed, or doesn't reach the "to" stop).
-function renderArrivalLine(el, train) {
-  el.replaceChildren();
-  if (!train.arrival) {
-    el.classList.add("hidden");
-    return;
-  }
-  el.classList.remove("hidden");
-
-  const time = document.createElement("span");
-  time.className = "arr-time";
-  time.classList.toggle("late", Boolean(train.arrivalScheduled && train.arrival !== train.arrivalScheduled));
-  time.textContent = train.arrival;
-
-  const meta = [];
-  if (train.journeyMinutes != null) meta.push(formatJourneyMinutes(train.journeyMinutes));
-  if (train.stopsBetween === 0) meta.push("non-stop");
-  else if (train.stopsBetween != null) meta.push(`${train.stopsBetween} stop${train.stopsBetween === 1 ? "" : "s"}`);
-
-  el.append("Arr ", time);
-  if (meta.length) {
-    const metaEl = document.createElement("span");
-    metaEl.className = "arr-meta";
-    metaEl.textContent = ` · ${meta.join(" · ")}`;
-    el.append(metaEl);
-  }
-}
-
 // Shared, global state so pip.js (loaded separately, and running inside the
 // floating PiP window) can read the latest trains without a second socket.
 window.TrainTracker = {
@@ -182,9 +147,6 @@ function renderTrains(trains, container, isPip = false, errorMessage = null) {
       ? `Est. ${t.platform}`
       : t.platform;
     renderOperatorBadge(card.querySelector(".card-operator"), t);
-
-    const arrivalEl = card.querySelector(".card-arrival");
-    if (arrivalEl) renderArrivalLine(arrivalEl, t);
 
     const pill = card.querySelector(".status-pill");
     pill.textContent = t.expected;
