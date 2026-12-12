@@ -23,11 +23,15 @@ source venv/bin/activate   # Windows: venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-You will need to use your API token from https://api-portal.rtt.io/. Set it as a RTT environment variable in an .env file in root of project before running the app:
+Copy the example settings file and fill in your own values:
 
+```bash
+cp .env.example .env   # Windows: copy .env.example .env
 ```
-RTT_TOKEN=<Your RTT API Token>
-```
+
+`.env` holds your secrets and is gitignored; `.env.example` is the committed
+template with dummy values. At minimum you need `RTT_TOKEN`, your API token
+from https://api-portal.rtt.io/.
 
 Then start the app:
 
@@ -55,6 +59,7 @@ instead, and the full board still works normally on the page.
 ```
 train-tracker/
 ├── app.py                # Flask + Socket.IO backend, RTT API integration
+├── .env.example          # Settings template (copy to .env)
 ├── requirements.txt
 ├── templates/
 │   └── index.html        # Main page markup
@@ -62,6 +67,7 @@ train-tracker/
 │   ├── style.css          # Dark theme, shared by main page + PiP window
 │   ├── app.js              # Socket.IO client, board rendering, shared state
 │   └── pip.js               # Document Picture-in-Picture logic
+├── tests/                # python -m pytest
 └── README.md
 ```
 
