@@ -570,16 +570,16 @@ function applyProgressLineColor(listEl, points, startIdx, atPlatform = false) {
 
       let dotY = 0;
       let showTrainDot = true;
-      if (anchorIdx === -1) {
-         // Hasn't left its first stop yet. Only show where it is when RTT
-         // reports it standing at the platform (at the boarding station) -
-         // otherwise its position isn't known, so no circle at all.
-         if (atPlatform) {
-            const boardingY = getVisualY(points[startIdx]);
-            if (boardingY !== null) dotY = boardingY;
-         } else {
-            showTrainDot = false;
-         }
+      if (atPlatform) {
+         // RTT says it's standing at the boarding station's platform. Trust
+         // that over the clock: a late train can still be there after its
+         // expected time has passed, and would otherwise slide down the line.
+         const boardingY = getVisualY(points[startIdx]);
+         if (boardingY !== null) dotY = boardingY;
+      } else if (anchorIdx === -1) {
+         // Hasn't left its first stop and isn't at the platform, so its
+         // position isn't known - no circle at all.
+         showTrainDot = false;
       } else if (anchorIdx === timePoints.length - 1) {
          const lastY = getVisualY(points[anchorIdx]);
          if (lastY !== null) dotY = lastY;
