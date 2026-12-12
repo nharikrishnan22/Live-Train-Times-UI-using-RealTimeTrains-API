@@ -70,12 +70,13 @@ window.TrainTracker = {
 
 // A train's server-provided "id" tracks its row/position in the feed, not
 // the physical service - as earlier trains depart and drop off the board,
-// later trains shift up and can end up wearing a different id. Notifications
-// need to stick to the actual train, so we key off its scheduled time and
-// destination instead, which stay the same for that service regardless of
-// where it currently sits on the board.
+// later trains shift up and can end up wearing a different id. Notifications,
+// open calling points and the bell need to stick to the actual train, so we
+// key off RTT's uniqueIdentity (e.g. "gb-nr:G77089:2026-12-12"): one run of
+// one service on one day. Unlike time + destination, it also tells apart two
+// services leaving at the same time for the same place (replacement buses).
 function trainKey(t) {
-  return `${t.time}__${t.destination}`;
+  return t.uniqueIdentity;
 }
 
 function statusClass(status) {
