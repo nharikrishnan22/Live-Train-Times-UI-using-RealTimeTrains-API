@@ -49,6 +49,41 @@ function renderOperatorBadge(container, train) {
   container.appendChild(img);
 }
 
+function formatJourneyMinutes(minutes) {
+  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  return `${minutes} min`;
+}
+
+// "Arr 20:13 · 21 min · 2 stops" under the destination. The arrival time is
+// red when it's later than scheduled. Hidden when the server couldn't work
+// out an arrival (cancelled, lookup failed, or doesn't reach the "to" stop).
+function renderArrivalLine(el, train) {
+  el.replaceChildren();
+  if (!train.arrival) {
+    el.classList.add("hidden");
+    return;
+  }
+  el.classList.remove("hidden");
+
+  const time = document.createElement("span");
+  time.className = "arr-time";
+  time.classList.toggle("late", Boolean(train.arrivalScheduled && train.arrival !== train.arrivalScheduled));
+  time.textContent = train.arrival;
+
+  const meta = [];
+  if (train.journeyMinutes != null) meta.push(formatJourneyMinutes(train.journeyMinutes));
+  if (train.stopsBetween === 0) meta.push("non-stop");
+  else if (train.stopsBetween != null) meta.push(`${train.stopsBetween} stop${train.stopsBetween === 1 ? "" : "s"}`);
+
+  el.append("Arr ", time);
+  if (meta.length) {
+    const metaEl = document.createElement("span");
+    metaEl.className = "arr-meta";
+    metaEl.textContent = ` · ${meta.join(" · ")}`;
+    el.append(metaEl);
+  }
+}
+
 // Shared, global state so pip.js (loaded separately, and running inside the
 // floating PiP window) can read the latest trains without a second socket.
 window.TrainTracker = {
@@ -106,7 +141,7 @@ function renderTrains(trains, container, isPip = false, errorMessage = null) {
   }
 
   // Applied here so the main board and the PiP window always match.
-  const shown = filterByOperator(trains);
+  const shown = sortTrains(filterByOperator(trains));
   if (shown.length === 0) {
     const empty = document.createElement("p");
     empty.className = isPip ? "pip-empty" : "loading";
@@ -147,6 +182,9 @@ function renderTrains(trains, container, isPip = false, errorMessage = null) {
       ? `Est. ${t.platform}`
       : t.platform;
     renderOperatorBadge(card.querySelector(".card-operator"), t);
+
+    const arrivalEl = card.querySelector(".card-arrival");
+    if (arrivalEl) renderArrivalLine(arrivalEl, t);
 
     const pill = card.querySelector(".status-pill");
     pill.textContent = t.expected;
@@ -1185,6 +1223,82 @@ const operatorMenu = document.getElementById("operator-menu");
 const filterNote = document.getElementById("filter-note");
 const filterNoteText = document.getElementById("filter-note-text");
 const filterShowAllBtn = document.getElementById("filter-show-all");
+const operatorFilterEl = document.getElementById("operator-filter");
+const sortToggle = document.getElementById("sort-toggle");
+
+// --- Leaving first / Arriving first ---
+// Also a personal view setting saved per route, like the operator filter.
+// Defaults to "Arriving first". Trains with no known arrival (cancelled, or
+// the server's lookup failed) go to the bottom in departure order.
+const SORT_STORAGE_KEY = "train-tracker-sort-order";
+let sortOrder = "arr";
+
+function readSortStore() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(SORT_STORAGE_KEY) || "{}");
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (err) {
+    console.warn("Couldn't load sort order:", err);
+    return {};
+  }
+}
+
+function saveSortOrder() {
+  if (!operatorRouteKey) return;
+  const store = readSortStore();
+  store[operatorRouteKey] = sortOrder;
+  try {
+    localStorage.setItem(SORT_STORAGE_KEY, JSON.stringify(store));
+  } catch (err) {
+    console.warn("Couldn't save sort order:", err);
+  }
+}
+
+// arrivalSort is a "YYYY-MM-DDTHH:MM" string from the server, so it sorts
+// correctly as text, including past midnight. Array sort is stable, so
+// trains arriving at the same time stay in departure order.
+function sortTrains(trains) {
+  if (sortOrder !== "arr") return trains;
+  return trains.slice().sort((a, b) => {
+    if (!a.arrivalSort || !b.arrivalSort) return (a.arrivalSort ? 0 : 1) - (b.arrivalSort ? 0 : 1);
+    return a.arrivalSort < b.arrivalSort ? -1 : a.arrivalSort > b.arrivalSort ? 1 : 0;
+  });
+}
+
+function boardHasArrivals() {
+  return (window.TrainTracker.trains || []).some((t) => t.arrivalSort);
+}
+
+function renderSortToggle() {
+  if (!sortToggle) return;
+  // Pointless without any arrival times (e.g. while the server is still
+  // looking them up after a route change).
+  sortToggle.classList.toggle("hidden", !boardHasArrivals());
+  sortToggle.querySelectorAll("button").forEach((btn) => {
+    btn.setAttribute("aria-pressed", btn.dataset.sort === sortOrder ? "true" : "false");
+  });
+}
+
+// The bar holds the order toggle and the operator dropdown; hide it when
+// neither is showing so it doesn't leave an empty gap.
+function updateFilterBarVisibility() {
+  if (!filterWrap) return;
+  const anyShown = [sortToggle, operatorFilterEl, filterNote]
+    .some((el) => el && !el.classList.contains("hidden"));
+  filterWrap.classList.toggle("hidden", !anyShown);
+}
+
+if (sortToggle) {
+  sortToggle.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-sort]");
+    if (!btn || btn.dataset.sort === sortOrder) return;
+    sortOrder = btn.dataset.sort;
+    saveSortOrder();
+    renderSortToggle();
+    renderBoard();
+    if (window.__pipRender) window.__pipRender();
+  });
+}
 
 function readOperatorFilterStore() {
   try {
@@ -1278,8 +1392,9 @@ function renderOperatorFilter() {
   // Nothing to choose between with a single operator - unless it's one
   // they've hidden, or they'd have no way to bring it back.
   const showControl = ops.length > 1 || isFiltered;
-  filterWrap.classList.toggle("hidden", !showControl);
+  if (operatorFilterEl) operatorFilterEl.classList.toggle("hidden", !showControl);
   if (!showControl) setOperatorMenuOpen(false);
+  renderSortToggle();
 
   if (!isFiltered) {
     operatorFilterValue.textContent = "All";
@@ -1321,6 +1436,7 @@ function renderOperatorFilter() {
   const hiddenCount = trains.length - filterByOperator(trains).length;
   filterNote.classList.toggle("hidden", hiddenCount === 0);
   filterNoteText.textContent = `${hiddenCount} train${hiddenCount === 1 ? "" : "s"} hidden ·`;
+  updateFilterBarVisibility();
 }
 
 if (filterWrap && operatorFilterBtn && operatorMenu) {
@@ -1358,6 +1474,7 @@ if (filterWrap && operatorFilterBtn && operatorMenu) {
     operatorRouteKey = key;
     const saved = readOperatorFilterStore()[key];
     hiddenOperators = new Set(Array.isArray(saved) ? saved : []);
+    sortOrder = readSortStore()[key] === "dep" ? "dep" : "arr";
     setOperatorMenuOpen(false);
     renderOperatorFilter();
     renderBoard();

@@ -1,0 +1,198 @@
+"""Arrival times at the "to" station, used for the board's "Arriving first"
+order and the "Arr 20:13 · 21 min · 2 stops" line on each card."""
+
+import unittest
+from datetime import datetime
+from unittest.mock import patch
+
+import app
+from app import add_journey_arrivals, journey_arrival, normalize_calling_point
+
+
+def point(station, time, live=None, arrival=None, arrival_live=None, current=False,
+          to=False, status="future", arrival_cancelled=False):
+    return {
+        "station": station, "time": time, "liveTime": live,
+        "arrivalTime": arrival, "arrivalLiveTime": arrival_live,
+        "arrivalCancelled": arrival_cancelled, "status": status,
+        "isCurrent": current, "isToStation": to,
+    }
+
+
+# Ely -> Cambridge, as on the live board: two stops in between.
+ELY_TO_CAMBRIDGE = [
+    point("King's Lynn", "19:20"),
+    point("Ely", "19:52", current=True),
+    point("Waterbeach", "20:02", arrival="20:01"),
+    point("Cambridge North", "20:07", arrival="20:06"),
+    point("Cambridge", "20:15", arrival="20:13", to=True),
+    point("London King's Cross", "21:05", arrival="21:05"),
+]
+
+
+def board_train(time="19:52", scheduled=datetime(2026, 12, 12, 19, 52), delay=0,
+                status="On time", uid="gb-nr:A1:2026-12-12"):
+    return {"time": time, "status": status, "uniqueIdentity": uid,
+            "_scheduled_dt": scheduled, "_delay_minutes": delay}
+
+
+class CallingPointArrivalFieldsTests(unittest.TestCase):
+    def test_keeps_arrival_separate_from_departure(self):
+        location = {
+            "location": {"description": "Cambridge", "shortCodes": ["CBG"]},
+            "temporalData": {
+                "arrival": {"scheduleAdvertised": "2026-12-12T20:13:00",
+                            "realtimeForecast": "2026-12-12T20:16:00", "isCancelled": False},
+                "departure": {"scheduleAdvertised": "2026-12-12T20:15:00",
+                              "realtimeForecast": "2026-12-12T20:18:00", "isCancelled": False},
+            },
+        }
+        p = normalize_calling_point(location, datetime(2026, 12, 12, 19, 0))
+        self.assertEqual(p["time"], "20:15")          # departure, as before
+        self.assertEqual(p["arrivalTime"], "20:13")
+        self.assertEqual(p["arrivalLiveTime"], "20:16")
+        self.assertFalse(p["arrivalCancelled"])
+
+    def test_origin_has_no_arrival(self):
+        location = {
+            "location": {"description": "Ely", "shortCodes": ["ELY"]},
+            "temporalData": {"departure": {"scheduleAdvertised": "2026-12-12T19:52:00"}},
+        }
+        p = normalize_calling_point(location, datetime(2026, 12, 12, 19, 0))
+        self.assertIsNone(p["arrivalTime"])
+        self.assertIsNone(p["arrivalLiveTime"])
+
+
+class JourneyArrivalTests(unittest.TestCase):
+    def setUp(self):
+        app._journey_cache.clear()
+        self.addCleanup(app._journey_cache.clear)
+
+    def test_uses_arrival_time_and_counts_stops_between(self):
+        with patch.object(app, "fetch_calling_points", return_value=ELY_TO_CAMBRIDGE) as fetch:
+            info = journey_arrival("gb-nr:A1:2026-12-12", "ELY", "CBG")
+        self.assertEqual(info, {"arrival": "20:13", "arrivalScheduled": "20:13", "stopsBetween": 2})
+        fetch.assert_called_once_with("gb-nr:A1:2026-12-12", current_short_codes=["ELY"],
+                                      to_short_codes=["CBG"])
+
+    def test_live_arrival_preferred(self):
+        points = [point("Ely", "19:48", current=True),
+                  point("Cambridge", "20:07", arrival="20:05", arrival_live="20:32", to=True)]
+        with patch.object(app, "fetch_calling_points", return_value=points):
+            info = journey_arrival("gb-nr:X:2026-12-12", "ELY", "CBG")
+        self.assertEqual(info["arrival"], "20:32")
+        self.assertEqual(info["arrivalScheduled"], "20:05")
+        self.assertEqual(info["stopsBetween"], 0)
+
+    def test_falls_back_to_time_when_no_arrival_block(self):
+        points = [point("Ely", "19:48", current=True), point("Cambridge", "20:07", to=True)]
+        with patch.object(app, "fetch_calling_points", return_value=points):
+            info = journey_arrival("gb-nr:X:2026-12-12", "ELY", "CBG")
+        self.assertEqual(info["arrival"], "20:07")
+
+    def test_cancelled_at_destination_has_no_arrival(self):
+        points = [point("Ely", "19:48", current=True),
+                  point("Cambridge", "20:07", arrival="20:05", to=True, status="cancelled",
+                        arrival_cancelled=True)]
+        with patch.object(app, "fetch_calling_points", return_value=points):
+            self.assertIsNone(journey_arrival("gb-nr:X:2026-12-12", "ELY", "CBG"))
+
+    def test_destination_before_boarding_is_ignored(self):
+        # Wrong direction: "to" station comes before the boarding station.
+        points = [point("Cambridge", "19:30", to=True), point("Ely", "19:48", current=True)]
+        with patch.object(app, "fetch_calling_points", return_value=points):
+            self.assertIsNone(journey_arrival("gb-nr:X:2026-12-12", "ELY", "CBG"))
+
+    def test_result_is_cached_briefly(self):
+        with patch.object(app, "fetch_calling_points", return_value=ELY_TO_CAMBRIDGE) as fetch:
+            journey_arrival("gb-nr:A1:2026-12-12", "ELY", "CBG")
+            journey_arrival("gb-nr:A1:2026-12-12", "ELY", "CBG")
+        fetch.assert_called_once()
+
+    def test_cache_is_per_route(self):
+        with patch.object(app, "fetch_calling_points", return_value=ELY_TO_CAMBRIDGE) as fetch:
+            journey_arrival("gb-nr:A1:2026-12-12", "ELY", "CBG")
+            journey_arrival("gb-nr:A1:2026-12-12", "ELY", "CMB")
+        self.assertEqual(fetch.call_count, 2)
+
+
+class AddJourneyArrivalsTests(unittest.TestCase):
+    def setUp(self):
+        app._journey_cache.clear()
+        self.addCleanup(app._journey_cache.clear)
+
+    def test_adds_arrival_journey_time_and_sort_key(self):
+        trains = [board_train()]
+        with patch.object(app, "fetch_calling_points", return_value=ELY_TO_CAMBRIDGE):
+            add_journey_arrivals(trains, "ELY", "CBG")
+        t = trains[0]
+        self.assertEqual(t["arrival"], "20:13")
+        self.assertEqual(t["stopsBetween"], 2)
+        self.assertEqual(t["journeyMinutes"], 21)
+        self.assertEqual(t["arrivalSort"], "2026-12-12T20:13")
+
+    def test_journey_time_counts_from_expected_departure(self):
+        # 19:48 running 26 mins late, arriving 20:32: an 18 min journey.
+        points = [point("Ely", "19:48", current=True),
+                  point("Cambridge", "20:07", arrival="20:05", arrival_live="20:32", to=True)]
+        trains = [board_train("19:48", datetime(2026, 12, 12, 19, 48), delay=26, status="Delayed")]
+        with patch.object(app, "fetch_calling_points", return_value=points):
+            add_journey_arrivals(trains, "ELY", "CBG")
+        self.assertEqual(trains[0]["journeyMinutes"], 18)
+
+    def test_arrival_after_midnight_sorts_on_next_day(self):
+        points = [point("Ely", "23:50", current=True),
+                  point("Cambridge", "00:12", arrival="00:10", to=True)]
+        trains = [board_train("23:50", datetime(2026, 12, 12, 23, 50))]
+        with patch.object(app, "fetch_calling_points", return_value=points):
+            add_journey_arrivals(trains, "ELY", "CBG")
+        self.assertEqual(trains[0]["arrivalSort"], "2026-12-13T00:10")
+        self.assertEqual(trains[0]["journeyMinutes"], 20)
+
+    def test_overtaking_train_sorts_first(self):
+        slow = board_train("19:48", datetime(2026, 12, 12, 19, 48), delay=26, status="Delayed",
+                           uid="gb-nr:SLOW:2026-12-12")
+        fast = board_train("19:52", datetime(2026, 12, 12, 19, 52), uid="gb-nr:FAST:2026-12-12")
+        slow_points = [point("Ely", "19:48", current=True),
+                       point("Cambridge", "20:07", arrival="20:05", arrival_live="20:32", to=True)]
+
+        def fake_fetch(uid, **kwargs):
+            return slow_points if "SLOW" in uid else ELY_TO_CAMBRIDGE
+
+        with patch.object(app, "fetch_calling_points", side_effect=fake_fetch):
+            trains = add_journey_arrivals([slow, fast], "ELY", "CBG")
+        by_arrival = sorted(trains, key=lambda t: t["arrivalSort"])
+        self.assertEqual([t["time"] for t in by_arrival], ["19:52", "19:48"])
+
+    def test_cancelled_trains_are_not_looked_up(self):
+        trains = [board_train(status="Cancelled")]
+        with patch.object(app, "fetch_calling_points") as fetch:
+            add_journey_arrivals(trains, "ELY", "CBG")
+        fetch.assert_not_called()
+        self.assertIsNone(trains[0]["arrival"])
+        self.assertIsNone(trains[0]["arrivalSort"])
+
+    def test_failed_lookup_only_blanks_that_train(self):
+        ok = board_train(uid="gb-nr:OK:2026-12-12")
+        bad = board_train(uid="gb-nr:BAD:2026-12-12")
+
+        def fake_fetch(uid, **kwargs):
+            if "BAD" in uid:
+                raise RuntimeError("RTT service error")
+            return ELY_TO_CAMBRIDGE
+
+        with patch.object(app, "fetch_calling_points", side_effect=fake_fetch):
+            add_journey_arrivals([ok, bad], "ELY", "CBG")
+        self.assertEqual(ok["arrival"], "20:13")
+        self.assertIsNone(bad["arrival"])
+
+    def test_no_route_means_no_lookups(self):
+        trains = [board_train()]
+        with patch.object(app, "fetch_calling_points") as fetch:
+            add_journey_arrivals(trains, None, "CBG")
+        fetch.assert_not_called()
+        self.assertIsNone(trains[0]["arrival"])
+
+
+if __name__ == "__main__":
+    unittest.main()

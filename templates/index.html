@@ -64,9 +64,15 @@
     <p class="route-error hidden" id="route-error"></p>
   </section>
 
-  <!-- Operator filter: hidden until the board has more than one operator -->
+  <!-- Board controls: order (leaving/arriving first) and operator filter.
+       Hidden while the board is empty; the operator dropdown only shows when
+       the board has more than one operator. -->
   <section class="filter-wrap hidden" id="filter-wrap">
-    <div class="operator-filter">
+    <div class="sort-toggle" id="sort-toggle" role="group" aria-label="Order trains by">
+      <button type="button" data-sort="dep" aria-pressed="false">Leaving first</button>
+      <button type="button" data-sort="arr" aria-pressed="true">Arriving first</button>
+    </div>
+    <div class="operator-filter hidden" id="operator-filter">
       <button type="button" class="operator-filter-btn" id="operator-filter-btn"
               aria-haspopup="true" aria-expanded="false" aria-controls="operator-menu">
         <span class="operator-filter-label">Operators</span>
@@ -113,6 +119,7 @@
           <div class="card-main">
             <div class="card-time"></div>
             <div class="card-dest"></div>
+            <div class="card-arrival hidden"></div>
             <div class="card-plat"></div>
           </div>
           <div class="card-status">

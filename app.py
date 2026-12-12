@@ -10,6 +10,7 @@ import os
 import threading
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from functools import lru_cache
 from urllib.parse import urlencode
@@ -467,6 +468,19 @@ def normalize_calling_point(location, now, current_short_codes=None, to_short_co
     forecast_dt = parse_datetime(primary_block.get("realtimeForecast"))
     live_dt = actual_dt or forecast_dt
 
+    # The arrival side, kept separately: "time" above is the departure at
+    # intermediate stops, but "when do I get there" needs the arrival.
+    arrival_scheduled_dt = None
+    arrival_live_dt = None
+    if arrival_block:
+        for field in ["scheduleAdvertised", "scheduleInternal"]:
+            arrival_scheduled_dt = parse_datetime(arrival_block.get(field))
+            if arrival_scheduled_dt:
+                break
+        arrival_live_dt = (parse_datetime(arrival_block.get("realtimeActual"))
+                           or parse_datetime(arrival_block.get("realtimeForecast")))
+    arrival_cancelled = bool(arrival_block and arrival_block.get("isCancelled"))
+
     if is_cancelled:
         expected_label = "Cancelled"
     elif live_dt:
@@ -489,6 +503,10 @@ def normalize_calling_point(location, now, current_short_codes=None, to_short_co
         "isTerminated": terminates_here,
         "isCurrent": is_current,
         "isToStation": is_to_station,
+        "arrivalTime": arrival_scheduled_dt.strftime("%H:%M") if arrival_scheduled_dt else None,
+        "arrivalLiveTime": (arrival_live_dt.strftime("%H:%M")
+                            if arrival_live_dt and not arrival_cancelled else None),
+        "arrivalCancelled": arrival_cancelled,
         "_scheduled_dt": scheduled_dt,
     }
 
@@ -545,6 +563,112 @@ def scheduled_service_destination(unique_identity):
         # Failed lookups must be retried on the next refresh, not cached.
         raise ValueError("Scheduled destination unavailable")
     return destination
+
+
+# --- Arrival at the destination, for "Arriving first" ---
+# The board query only knows when trains leave the boarding station, so each
+# train's calling points are looked up for its arrival at the "to" station.
+# Cached briefly so a 30s refresh doesn't re-fetch all 10 trains every time;
+# arrival forecasts still update within a minute.
+JOURNEY_CACHE_SECONDS = int(os.getenv("JOURNEY_CACHE_SECONDS", "60"))
+JOURNEY_LOOKUP_WORKERS = 4
+_journey_cache = {}
+_journey_cache_lock = threading.Lock()
+
+
+def _clock_time_after(base_dt, hhmm):
+    """The datetime showing clock time hhmm on or after base_dt (allowing a
+    little slack), so an arrival past midnight lands on the next day."""
+    hour, minute = (int(part) for part in hhmm.split(":"))
+    candidate = base_dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if candidate < base_dt - timedelta(hours=1):
+        candidate += timedelta(days=1)
+    return candidate
+
+
+def journey_arrival(unique_identity, from_code, to_code):
+    """Arrival details at to_code for one service boarded at from_code:
+    {"arrival", "arrivalScheduled", "stopsBetween"}, or None if the service
+    doesn't reach to_code after boarding (or is cancelled there)."""
+    key = (unique_identity, from_code, to_code)
+    now = datetime.now()
+    with _journey_cache_lock:
+        cached = _journey_cache.get(key)
+    if cached and (now - cached[0]).total_seconds() < JOURNEY_CACHE_SECONDS:
+        return cached[1]
+
+    points = fetch_calling_points(unique_identity, current_short_codes=[from_code],
+                                  to_short_codes=[to_code])
+    boarding_idx = next((i for i, p in enumerate(points) if p.get("isCurrent")), None)
+    dest_idx = next((i for i, p in enumerate(points)
+                     if p.get("isToStation") and (boarding_idx is None or i > boarding_idx)), None)
+
+    result = None
+    if dest_idx is not None:
+        dest = points[dest_idx]
+        scheduled = dest.get("arrivalTime") or (dest.get("time") if dest.get("time") != "—" else None)
+        live = dest.get("arrivalLiveTime") or dest.get("liveTime")
+        if scheduled and not dest.get("arrivalCancelled") and dest.get("status") != "cancelled":
+            result = {
+                "arrival": live or scheduled,
+                "arrivalScheduled": scheduled,
+                "stopsBetween": dest_idx - boarding_idx - 1 if boarding_idx is not None else None,
+            }
+
+    with _journey_cache_lock:
+        _journey_cache[key] = (now, result)
+        # Drop entries for trains that have long gone.
+        for stale in [k for k, (at, _) in _journey_cache.items()
+                      if (now - at).total_seconds() > 30 * 60]:
+            del _journey_cache[stale]
+    return result
+
+
+def add_journey_arrivals(train_list, from_code, to_code):
+    """Adds arrival, arrivalScheduled, stopsBetween, journeyMinutes and
+    arrivalSort (a sortable "YYYY-MM-DDTHH:MM" string) to each train, or
+    None for each if unknown. A failed lookup only blanks that one train."""
+    def lookup(train):
+        if train.get("status") == "Cancelled" or not train.get("uniqueIdentity"):
+            return None
+        try:
+            return journey_arrival(train["uniqueIdentity"], from_code, to_code)
+        except Exception as exc:
+            print(f"[journey] {train.get('uniqueIdentity')} arrival lookup failed: {exc}", flush=True)
+            return None
+
+    if not train_list or not from_code or not to_code:
+        results = [None] * len(train_list or [])
+    else:
+        with ThreadPoolExecutor(max_workers=JOURNEY_LOOKUP_WORKERS) as pool:
+            results = list(pool.map(lookup, train_list))
+
+    for train, info in zip(train_list or [], results):
+        train.update({"arrival": None, "arrivalScheduled": None, "stopsBetween": None,
+                      "journeyMinutes": None, "arrivalSort": None})
+        if not info:
+            continue
+        departs = train["_scheduled_dt"] + timedelta(minutes=train.get("_delay_minutes") or 0)
+        try:
+            arrives = _clock_time_after(departs, info["arrival"])
+        except (ValueError, AttributeError):
+            continue
+        train.update({
+            "arrival": info["arrival"],
+            "arrivalScheduled": info["arrivalScheduled"],
+            "stopsBetween": info["stopsBetween"],
+            "journeyMinutes": max(0, int((arrives - departs).total_seconds() // 60)),
+            "arrivalSort": arrives.strftime("%Y-%m-%dT%H:%M"),
+        })
+    return train_list
+
+
+def with_journey_arrivals(train_list):
+    """add_journey_arrivals() for the route currently on the board. Kept
+    out of fetch_and_normalize_trains() so the board itself never waits on,
+    or fails because of, the extra per-train lookups."""
+    route = get_current_route()
+    return add_journey_arrivals(train_list, route.get("from"), route.get("to"))
 
 
 def fetch_stops_from_api():
@@ -669,7 +793,7 @@ def refresh_and_broadcast():
     """
     global last_refresh_error
     try:
-        normalized = fetch_and_normalize_trains()
+        normalized = with_journey_arrivals(fetch_and_normalize_trains())
         with state_lock:
             trains[:] = normalized
             payload = public_payload(trains)
@@ -695,7 +819,7 @@ def seed_trains():
             return
 
         try:
-            trains = fetch_and_normalize_trains()
+            trains = with_journey_arrivals(fetch_and_normalize_trains())
         except Exception as exc:
             print(f"[4/5] RTT API unavailable: {exc}", flush=True)
             trains = []
