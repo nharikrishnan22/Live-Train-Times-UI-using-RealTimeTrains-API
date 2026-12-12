@@ -624,6 +624,16 @@ def journey_arrival(unique_identity, from_code, to_code):
     return result
 
 
+def _earliest_arrival_if_left_now(train, arrival_scheduled):
+    """For a train still at the platform: now plus its scheduled journey time.
+    RTT's arrival forecast can lag a train being held, so this stops one that
+    is going nowhere from sorting ahead of trains that will beat it there."""
+    scheduled_departs = train["_scheduled_dt"]
+    run_time = _clock_time_after(scheduled_departs, arrival_scheduled) - scheduled_departs
+    now = _comparable_now(scheduled_departs, _board_now()).replace(second=0, microsecond=0)
+    return now + run_time
+
+
 def add_journey_arrivals(train_list, from_code, to_code):
     """Adds arrival, arrivalScheduled, stopsBetween, journeyMinutes and
     arrivalSort (a sortable "YYYY-MM-DDTHH:MM" string) to each train, or
@@ -651,6 +661,8 @@ def add_journey_arrivals(train_list, from_code, to_code):
         departs = train["_scheduled_dt"] + timedelta(minutes=train.get("_delay_minutes") or 0)
         try:
             arrives = _clock_time_after(departs, info["arrival"])
+            if train.get("atPlatform"):
+                arrives = max(arrives, _earliest_arrival_if_left_now(train, info["arrivalScheduled"]))
         except (ValueError, AttributeError):
             continue
         train.update({
@@ -740,6 +752,32 @@ def _board_now():
     return datetime.now()
 
 
+def _comparable_now(expected_dt, now):
+    """`now` in the same naive/aware form as `expected_dt`."""
+    if expected_dt.tzinfo is not None and now.tzinfo is None:
+        return now.astimezone(expected_dt.tzinfo)
+    if expected_dt.tzinfo is None and now.tzinfo is not None:
+        return now.astimezone().replace(tzinfo=None)
+    return now
+
+
+def _expected_departure_passed(train, now):
+    """True once the train's expected departure minute is over. Board times
+    are to the minute, so a train counts as due for the whole of that minute."""
+    expected_dt = train["_scheduled_dt"] + timedelta(minutes=train.get("_delay_minutes") or 0)
+    return expected_dt + timedelta(minutes=1) <= _comparable_now(expected_dt, now)
+
+
+def mark_overdue_at_platform(train, now):
+    """A train still at the platform after the time RTT expected it to leave
+    is late, even if RTT hasn't moved its expected time yet. Show "Delayed"
+    with no time rather than a stale "On time" or "Exp 20:47"."""
+    if train.get("atPlatform") and train["status"] != "Cancelled" and _expected_departure_passed(train, now):
+        train["status"] = "Delayed"
+        train["expected"] = "Delayed"
+    return train
+
+
 def is_still_on_board(train, now):
     """Whether a (not recorded as departed) train belongs on the board,
     matching realtimetrains.co.uk: anything RTT reports as at the platform
@@ -749,14 +787,7 @@ def is_still_on_board(train, now):
     past) and cancelled trains whose time has gone."""
     if train.get("atPlatform"):
         return True
-    expected_dt = train["_scheduled_dt"] + timedelta(minutes=train.get("_delay_minutes") or 0)
-    comparison_now = now
-    if expected_dt.tzinfo is not None and now.tzinfo is None:
-        comparison_now = now.astimezone(expected_dt.tzinfo)
-    elif expected_dt.tzinfo is None and now.tzinfo is not None:
-        comparison_now = now.astimezone().replace(tzinfo=None)
-    # Board times are to the minute, so keep it for the whole of that minute.
-    return expected_dt + timedelta(minutes=1) > comparison_now
+    return not _expected_departure_passed(train, now)
 
 
 def fetch_and_normalize_trains():
@@ -764,7 +795,7 @@ def fetch_and_normalize_trains():
     services = [s for s in fetch_rtt_services() if not has_departed(s)]
     candidates = [normalize_service_to_train(service, 0) for service in services]
     # Filter before taking the first 10, so gone trains don't use up slots.
-    candidates = [t for t in candidates if is_still_on_board(t, now)]
+    candidates = [mark_overdue_at_platform(t, now) for t in candidates if is_still_on_board(t, now)]
     candidates.sort(key=lambda t: t["_scheduled_dt"])
     normalized = candidates[:10]
     for idx, train in enumerate(normalized):

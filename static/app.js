@@ -435,9 +435,11 @@ function getPointMinutes(point) {
   return timeToMinutes(str);
 }
 
-function applyProgressLineColor(listEl, points, startIdx, atPlatform = false) {
+function applyProgressLineColor(listEl, points, startIdx, atPlatform = false, lateAtPlatform = false) {
   const originPoint = points[startIdx];
-  const color = callingPointOnTimeColor(originPoint);
+  // Still at the platform past its departure time: late, whatever the
+  // (not yet updated) calling point times say - matches the "Delayed" pill.
+  const color = lateAtPlatform ? "var(--red)" : callingPointOnTimeColor(originPoint);
 
   if (!listEl || listEl.children.length === 0) return;
 
@@ -696,11 +698,12 @@ function renderCallingPointsList(listEl, points, trainKeyStr = "") {
   const segments = buildCallingPointSegments(points, startIdx, endIdx);
   // Looked up on every refresh, so the circle appears as soon as the board's
   // next update reports the train at the platform.
-  const isAtPlatform = () => {
-    const train = (window.TrainTracker.trains || []).find((t) => trainKey(t) === trainKeyStr);
-    return Boolean(train && train.atPlatform);
+  const liveTrain = () => (window.TrainTracker.trains || []).find((t) => trainKey(t) === trainKeyStr);
+  const refreshProgressLine = () => {
+    const train = liveTrain();
+    const atPlatform = Boolean(train && train.atPlatform);
+    applyProgressLineColor(listEl, points, startIdx, atPlatform, atPlatform && train.status === "Delayed");
   };
-  const refreshProgressLine = () => applyProgressLineColor(listEl, points, startIdx, isAtPlatform());
 
   segments.forEach((seg) => {
     if (seg.kind === "single") {
@@ -976,6 +979,8 @@ function sendDesktopNotification(train, prevDelay = 0) {
       title = `Delayed — ${train.time} to ${train.destination}`;
       body = `Delayed by ${minutes} minute${minutes === 1 ? "" : "s"}`;
     }
+  } else if (train.atPlatform) {
+    body = "Still at the platform after its departure time";
   } else {
     body = train.expected || "This train is running late.";
   }

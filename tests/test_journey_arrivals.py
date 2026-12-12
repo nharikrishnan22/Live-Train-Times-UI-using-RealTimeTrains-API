@@ -1,5 +1,5 @@
 """Arrival times at the "to" station, used for the board's "Arriving first"
-order and the "Arr 20:13 · 21 min · 2 stops" line on each card."""
+order."""
 
 import unittest
 from datetime import datetime
@@ -163,6 +163,31 @@ class AddJourneyArrivalsTests(unittest.TestCase):
             trains = add_journey_arrivals([slow, fast], "ELY", "CBG")
         by_arrival = sorted(trains, key=lambda t: t["arrivalSort"])
         self.assertEqual([t["time"] for t in by_arrival], ["19:52", "19:48"])
+
+    def _held_train(self, hour, minute):
+        # 20:42 Cambridge -> London Kings Cross at platform 4, due in 21:31
+        # (49 min); RTT's arrival forecast hasn't moved off 21:31.
+        points = [point("Cambridge", "20:42", current=True),
+                  point("London Kings Cross", "21:32", arrival="21:31", arrival_live="21:31", to=True)]
+        train = board_train("20:42", datetime(2026, 12, 12, 20, 42), uid="gb-nr:HELD:2026-12-12")
+        train["atPlatform"] = True
+        with patch.object(app, "fetch_calling_points", return_value=points), \
+                patch.object(app, "_board_now", return_value=datetime(2026, 12, 12, hour, minute)):
+            add_journey_arrivals([train], "CBG", "KGX")
+        return train
+
+    def test_at_platform_before_departure_keeps_rtt_arrival(self):
+        self.assertEqual(self._held_train(20, 40)["arrivalSort"], "2026-12-12T21:31")
+
+    def test_held_at_platform_arrives_no_sooner_than_now_plus_journey(self):
+        # Still there at 20:50: it can't arrive before 20:50 + 49 min.
+        self.assertEqual(self._held_train(20, 50)["arrivalSort"], "2026-12-12T21:39")
+
+    def test_long_hold_sorts_behind_the_next_train(self):
+        held = self._held_train(21, 25)  # earliest now 22:14
+        next_train = {"time": "21:12", "arrivalSort": "2026-12-12T22:07"}
+        order = sorted([held, next_train], key=lambda t: t["arrivalSort"])
+        self.assertEqual([t["time"] for t in order], ["21:12", "20:42"])
 
     def test_cancelled_trains_are_not_looked_up(self):
         trains = [board_train(status="Cancelled")]
