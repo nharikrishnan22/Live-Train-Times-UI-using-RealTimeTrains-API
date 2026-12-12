@@ -105,7 +105,17 @@ function renderTrains(trains, container, isPip = false, errorMessage = null) {
     return;
   }
 
-  trains.forEach((t) => {
+  // Applied here so the main board and the PiP window always match.
+  const shown = filterByOperator(trains);
+  if (shown.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = isPip ? "pip-empty" : "loading";
+    empty.textContent = "No departures from the selected operators.";
+    container.appendChild(empty);
+    return;
+  }
+
+  shown.forEach((t) => {
     let card;
     if (isPip) {
       card = document.createElement("div");
@@ -1125,6 +1135,205 @@ boardRows.addEventListener("click", (e) => {
 });
 
 refreshPermissionUI();
+
+// --- Operator filter ---
+// Lets each viewer hide operators they can't use (e.g. on an operator-only
+// ticket). Unlike the route, which is shared by everyone, this is a personal
+// view setting: saved in localStorage per from/to route, so hiding Northern
+// on one journey doesn't hide it on another. We store the operators to
+// *hide*, so an operator that newly turns up on the board shows by default.
+const OPERATOR_FILTER_STORAGE_KEY = "train-tracker-hidden-operators";
+let operatorRouteKey = null;
+let hiddenOperators = new Set();
+
+const filterWrap = document.getElementById("filter-wrap");
+const operatorFilterBtn = document.getElementById("operator-filter-btn");
+const operatorFilterValue = document.getElementById("operator-filter-value");
+const operatorMenu = document.getElementById("operator-menu");
+const filterNote = document.getElementById("filter-note");
+const filterNoteText = document.getElementById("filter-note-text");
+const filterShowAllBtn = document.getElementById("filter-show-all");
+
+function readOperatorFilterStore() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(OPERATOR_FILTER_STORAGE_KEY) || "{}");
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (err) {
+    console.warn("Couldn't load operator filter:", err);
+    return {};
+  }
+}
+
+function saveHiddenOperators() {
+  if (!operatorRouteKey) return;
+  const store = readOperatorFilterStore();
+  if (hiddenOperators.size) {
+    store[operatorRouteKey] = Array.from(hiddenOperators);
+  } else {
+    delete store[operatorRouteKey];
+  }
+  try {
+    localStorage.setItem(OPERATOR_FILTER_STORAGE_KEY, JSON.stringify(store));
+  } catch (err) {
+    console.warn("Couldn't save operator filter:", err);
+  }
+}
+
+function filterByOperator(trains) {
+  if (!hiddenOperators.size) return trains || [];
+  return (trains || []).filter((t) => !hiddenOperators.has(t.operatorCode));
+}
+
+// Operators on the current board as [code, name] pairs, sorted by name.
+// Trains without an operator code are never filtered, so they're not listed.
+function boardOperators() {
+  const ops = new Map();
+  (window.TrainTracker.trains || []).forEach((t) => {
+    if (t.operatorCode && !ops.has(t.operatorCode)) {
+      ops.set(t.operatorCode, t.operatorName || t.operatorCode);
+    }
+  });
+  return Array.from(ops).sort((a, b) => a[1].localeCompare(b[1]));
+}
+
+function setOperatorMenuOpen(open) {
+  if (!operatorMenu || !operatorFilterBtn) return;
+  operatorMenu.classList.toggle("hidden", !open);
+  operatorFilterBtn.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+// Re-draws everything that depends on the filter after it changes.
+function applyOperatorFilterChange() {
+  saveHiddenOperators();
+  renderOperatorFilter();
+  renderBoard();
+  if (window.__pipRender) window.__pipRender();
+}
+
+function operatorOption(label, checked, onChange, operator) {
+  const row = document.createElement("label");
+  row.className = operator ? "operator-option" : "operator-option operator-option-all";
+
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.checked = checked === true;
+  box.indeterminate = checked === "mixed";
+  box.addEventListener("change", onChange);
+  row.appendChild(box);
+
+  if (operator) {
+    const logoSlot = document.createElement("span");
+    logoSlot.className = "operator-option-logo";
+    renderOperatorBadge(logoSlot, operator);
+    // The name is right next to it, so screen readers don't need it twice.
+    const img = logoSlot.querySelector("img");
+    if (img) img.alt = "";
+    row.appendChild(logoSlot);
+  }
+
+  const text = document.createElement("span");
+  text.textContent = label;
+  row.appendChild(text);
+  return row;
+}
+
+function renderOperatorFilter() {
+  if (!filterWrap) return;
+  const ops = boardOperators();
+  const shownOps = ops.filter(([code]) => !hiddenOperators.has(code));
+  const isFiltered = shownOps.length !== ops.length;
+
+  // Nothing to choose between with a single operator - unless it's one
+  // they've hidden, or they'd have no way to bring it back.
+  const showControl = ops.length > 1 || isFiltered;
+  filterWrap.classList.toggle("hidden", !showControl);
+  if (!showControl) setOperatorMenuOpen(false);
+
+  if (!isFiltered) {
+    operatorFilterValue.textContent = "All";
+  } else if (shownOps.length === 0) {
+    operatorFilterValue.textContent = "None";
+  } else if (shownOps.length === 1) {
+    operatorFilterValue.textContent = `${shownOps[0][1]} only`;
+  } else {
+    operatorFilterValue.textContent = `${shownOps.length} of ${ops.length}`;
+  }
+  operatorFilterBtn.classList.toggle("filtered", isFiltered);
+
+  const allState = !isFiltered ? true : shownOps.length ? "mixed" : false;
+  const options = [
+    operatorOption("All operators", allState, () => {
+      if (isFiltered) {
+        ops.forEach(([code]) => hiddenOperators.delete(code));
+      } else {
+        ops.forEach(([code]) => hiddenOperators.add(code));
+      }
+      applyOperatorFilterChange();
+    }),
+  ];
+  ops.forEach(([code, name]) => {
+    options.push(
+      operatorOption(name, !hiddenOperators.has(code), () => {
+        if (hiddenOperators.has(code)) {
+          hiddenOperators.delete(code);
+        } else {
+          hiddenOperators.add(code);
+        }
+        applyOperatorFilterChange();
+      }, { operatorCode: code, operatorName: name })
+    );
+  });
+  operatorMenu.replaceChildren(...options);
+
+  const trains = window.TrainTracker.trains || [];
+  const hiddenCount = trains.length - filterByOperator(trains).length;
+  filterNote.classList.toggle("hidden", hiddenCount === 0);
+  filterNoteText.textContent = `${hiddenCount} train${hiddenCount === 1 ? "" : "s"} hidden ·`;
+}
+
+if (filterWrap && operatorFilterBtn && operatorMenu) {
+  operatorFilterBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setOperatorMenuOpen(operatorMenu.classList.contains("hidden"));
+  });
+
+  document.addEventListener("click", (e) => {
+    // composedPath() rather than contains(): ticking an option rebuilds the
+    // menu, which can detach the clicked element before this runs.
+    const path = e.composedPath();
+    if (!operatorMenu.classList.contains("hidden") && !path.includes(operatorMenu)
+        && !path.includes(operatorFilterBtn)) {
+      setOperatorMenuOpen(false);
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !operatorMenu.classList.contains("hidden")) {
+      setOperatorMenuOpen(false);
+      operatorFilterBtn.focus();
+    }
+  });
+
+  filterShowAllBtn.addEventListener("click", () => {
+    hiddenOperators.clear();
+    applyOperatorFilterChange();
+  });
+
+  // Each route has its own filter; the route can change from any client.
+  socket.on("route_updated", (route) => {
+    const key = `${(route && route.from) || ""}>${(route && route.to) || ""}`;
+    if (key === operatorRouteKey) return;
+    operatorRouteKey = key;
+    const saved = readOperatorFilterStore()[key];
+    hiddenOperators = new Set(Array.isArray(saved) ? saved : []);
+    setOperatorMenuOpen(false);
+    renderOperatorFilter();
+    renderBoard();
+    if (window.__pipRender) window.__pipRender();
+  });
+
+  window.TrainTracker.onUpdate(renderOperatorFilter);
+}
 
 // --- Station autocomplete + live from/to route selection ---
 let allStops = [];

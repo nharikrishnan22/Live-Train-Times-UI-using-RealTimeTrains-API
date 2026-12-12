@@ -64,6 +64,25 @@
     <p class="route-error hidden" id="route-error"></p>
   </section>
 
+  <!-- Operator filter: hidden until the board has more than one operator -->
+  <section class="filter-wrap hidden" id="filter-wrap">
+    <div class="operator-filter">
+      <button type="button" class="operator-filter-btn" id="operator-filter-btn"
+              aria-haspopup="true" aria-expanded="false" aria-controls="operator-menu">
+        <span class="operator-filter-label">Operators</span>
+        <span class="operator-filter-value" id="operator-filter-value">All</span>
+        <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+      <div class="operator-menu hidden" id="operator-menu"></div>
+    </div>
+    <p class="filter-note hidden" id="filter-note">
+      <span id="filter-note-text"></span>
+      <button type="button" id="filter-show-all">Show all</button>
+    </p>
+  </section>
+
   <p class="feed-error hidden" id="feed-error"></p>
 
   <main class="board-wrap">
