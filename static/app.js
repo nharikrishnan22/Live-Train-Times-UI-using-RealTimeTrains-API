@@ -1037,16 +1037,124 @@ function sendPlatformNotification(train, prev, isConfirmationOnly) {
   }
 }
 
-function checkWatchedTrains(trainList) {
-  (trainList || []).forEach((t) => {
-    const idKey = trainKey(t);
-    const isBad = t.status === "Delayed" || t.status === "Cancelled";
-    const prev = notifyMemory.get(idKey);
-    const wasBad = prev && (prev.status === "Delayed" || prev.status === "Cancelled");
+function platformSuffix(train) {
+  return train.platform && train.platform !== "—" ? ` · Platform ${train.platform}` : "";
+}
 
-    // Calculate current and previous delay in minutes
-    const currentDelay = inferDelayMinutes(t) || 0;
-    const prevDelay = prev ? (prev.delayMinutes || 0) : 0;
+function showNotification(title, body, tag) {
+  if (!notificationsSupported() || Notification.permission !== "granted") return;
+  try {
+    new Notification(title, { body, tag, renotify: true });
+  } catch (err) {
+    console.error("Failed to show notification:", err);
+  }
+}
+
+// The watched train has pulled in (or is standing) at the platform.
+function sendAtPlatformNotification(train, prev) {
+  const prevPlatform = prev && prev.platform && prev.platform !== "—" ? prev.platform : null;
+  const moved = prevPlatform && prevPlatform !== train.platform ? ` (changed from ${prevPlatform})` : "";
+  // The title already gives the departure time, so no times here.
+  const late = train.status === "Delayed" ? ", running late" : "";
+  const body = `Your train is at platform ${train.platform}${moved}${late}.`;
+  showNotification(`At platform — ${train.time} to ${train.destination}`, body, `train-${trainKey(train)}`);
+}
+
+// The watched train is still at the platform after it should have left.
+function sendHeldNotification(train) {
+  const where = train.platform && train.platform !== "—" ? `platform ${train.platform}` : "the platform";
+  showNotification(
+    `Delayed — ${train.time} to ${train.destination}`,
+    `Still at ${where} after its ${train.time} departure time`,
+    `train-${trainKey(train)}`
+  );
+}
+
+// A later train now arrives before the watched one.
+function sendFasterTrainNotification(watched, faster) {
+  const to = (window.TrainTracker.currentRoute || {}).toDescription || faster.destination;
+  showNotification(
+    `Faster train — ${faster.time} to ${faster.destination}`,
+    `Gets to ${to} at ${arrivalClock(faster)}, before your ${watched.time} (${arrivalClock(watched)})${platformSuffix(faster)}`,
+    `train-faster-${trainKey(watched)}`
+  );
+}
+
+// Held at the platform past its departure time with no new time from RTT:
+// the server shows these as plain "Delayed" (no clock time).
+function isHeldAtPlatform(t) {
+  return Boolean(t.atPlatform) && t.status === "Delayed" && inferDelayMinutes(t) == null;
+}
+
+// The arrival clock time ("22:07") the board sorts by, for alerts.
+function arrivalClock(t) {
+  return t && t.arrivalSort ? t.arrivalSort.slice(11, 16) : null;
+}
+
+// A train that leaves after `watched` but now gets to the "to" station at
+// least 2 minutes before it (e.g. overtaking a badly delayed train). The
+// list comes from the server in departure order, so "leaves after" is
+// "later in the list". Returns the one arriving soonest, or null.
+const FASTER_MARGIN_MINUTES = 2;
+function fasterTrainThan(watched, trainList) {
+  if (!watched.arrivalSort) return null;
+  const idx = trainList.indexOf(watched);
+  const watchedArr = Date.parse(watched.arrivalSort);
+  let best = null;
+  trainList.slice(idx + 1).forEach((other) => {
+    if (!other.arrivalSort || other.status === "Cancelled") return;
+    const gain = (watchedArr - Date.parse(other.arrivalSort)) / 60000;
+    if (gain < FASTER_MARGIN_MINUTES) return;
+    if (!best || other.arrivalSort < best.arrivalSort) best = other;
+  });
+  return best;
+}
+
+// What we remember about a train between updates, to alert only on change.
+function notifySnapshot(t, trainList, overrides = {}) {
+  const faster = fasterTrainThan(t, trainList);
+  return {
+    status: t.status,
+    expected: t.expected,
+    delayMinutes: inferDelayMinutes(t) || 0,
+    platform: t.platform,
+    platformEstimated: t.platformEstimated,
+    atPlatform: Boolean(t.atPlatform),
+    heldNotified: isHeldAtPlatform(t),
+    fasterAlerted: faster ? [trainKey(faster)] : [],
+    ...overrides,
+  };
+}
+
+function checkWatchedTrains(trainList) {
+  trainList = trainList || [];
+  trainList.forEach((t) => {
+    const idKey = trainKey(t);
+    const prev = notifyMemory.get(idKey);
+    if (!prev) {
+      notifyMemory.set(idKey, notifySnapshot(t, trainList));
+      return;
+    }
+    const watched = NotifySettings.watchedIds.has(idKey);
+    const isBad = t.status === "Delayed" || t.status === "Cancelled";
+    const wasBad = prev.status === "Delayed" || prev.status === "Cancelled";
+
+    // At the platform: alert once when the train arrives at it, and once if
+    // it's then held there past its departure time (the arrival alert covers
+    // both if it's already late when it pulls in). Both stay "sent" until
+    // the train leaves the platform.
+    const held = isHeldAtPlatform(t);
+    const arrivedAtPlatform = Boolean(t.atPlatform) && !prev.atPlatform;
+    const heldNotified = Boolean(t.atPlatform) && (prev.heldNotified || held);
+    const shouldNotifyHeld = watched && held && !prev.heldNotified && !arrivedAtPlatform;
+    const shouldNotifyAtPlatform = watched && arrivedAtPlatform && t.status !== "Cancelled";
+
+    // A held train has no new time, so keep the last known delay rather than
+    // reading it as 0 - otherwise "Exp 20:55" -> "Delayed" -> "Exp 21:00"
+    // would alert at every step.
+    const knownDelay = inferDelayMinutes(t);
+    const currentDelay = knownDelay == null ? (held ? prev.delayMinutes || 0 : 0) : knownDelay;
+    const prevDelay = prev.delayMinutes || 0;
     const delayDiff = Math.abs(currentDelay - prevDelay);
 
     // Determine if the time shift warrants a notification
@@ -1058,45 +1166,68 @@ function checkWatchedTrains(trainList) {
       // 3+ minutes: notify only if the delay changes by 3+ minutes
       significantTimeChange = delayDiff >= 3;
     }
+    // While held, only a meaningfully later time is news.
+    if (prev.heldNotified && t.atPlatform && currentDelay < prevDelay) {
+      significantTimeChange = false;
+    }
 
-    const statusChanged = !prev || prev.status !== t.status;
+    const statusChanged = prev.status !== t.status;
     const shouldNotifyStatus =
-      NotifySettings.watchedIds.has(idKey) &&
+      watched &&
+      !shouldNotifyHeld &&
+      !shouldNotifyAtPlatform && // that alert already says it's late
       (statusChanged || significantTimeChange) &&
       (isBad || (!isBad && wasBad)); // Notify on bad state or recovery
 
     // Platform: notify once a platform becomes known, once an estimated
     // ("planned") platform gets confirmed ("actual") - even if the number
     // doesn't change - and any time the platform number itself changes.
+    // The "at platform" alert already gives the platform, so skip it then.
     const hasPlatform = !!t.platform && t.platform !== "—";
-    const prevHasPlatform = !!prev && !!prev.platform && prev.platform !== "—";
-    const platformValueChanged =
-      !!prev && prevHasPlatform && hasPlatform && prev.platform !== t.platform;
-    const platformNewlyKnown = !!prev && !prevHasPlatform && hasPlatform;
+    const prevHasPlatform = !!prev.platform && prev.platform !== "—";
+    const platformValueChanged = prevHasPlatform && hasPlatform && prev.platform !== t.platform;
+    const platformNewlyKnown = !prevHasPlatform && hasPlatform;
     const platformConfirmed =
-      !!prev && prevHasPlatform && !!prev.platformEstimated && !t.platformEstimated && hasPlatform;
+      prevHasPlatform && !!prev.platformEstimated && !t.platformEstimated && hasPlatform;
     const shouldNotifyPlatform =
-      NotifySettings.watchedIds.has(idKey) &&
+      watched &&
+      !shouldNotifyAtPlatform &&
       hasPlatform &&
       (platformValueChanged || platformNewlyKnown || platformConfirmed);
+
+    // Another train now gets there first: alert once per train that does,
+    // even if it drops in and out of the margin as the times move.
+    const faster = fasterTrainThan(t, trainList);
+    const fasterKey = faster ? trainKey(faster) : null;
+    const fasterAlerted = prev.fasterAlerted || [];
+    const shouldNotifyFaster = watched && fasterKey && !fasterAlerted.includes(fasterKey);
 
     if (shouldNotifyStatus) {
       sendDesktopNotification(t, prevDelay);
     }
+    if (shouldNotifyHeld) {
+      sendHeldNotification(t);
+    }
+    if (shouldNotifyAtPlatform) {
+      sendAtPlatformNotification(t, prev);
+    }
     if (shouldNotifyPlatform) {
       sendPlatformNotification(t, prev, platformConfirmed && !platformValueChanged);
     }
-
-    if (shouldNotifyStatus || shouldNotifyPlatform || !prev) {
-      // Update memory when we notify, or to seed initial state
-      notifyMemory.set(idKey, {
-        status: t.status,
-        expected: t.expected,
-        delayMinutes: currentDelay,
-        platform: t.platform,
-        platformEstimated: t.platformEstimated,
-      });
+    if (shouldNotifyFaster) {
+      sendFasterTrainNotification(t, faster);
     }
+
+    // The delay/platform fields record what we last alerted about; the
+    // at-platform and faster-train fields always follow the latest update.
+    const alerted = shouldNotifyStatus || shouldNotifyHeld || shouldNotifyAtPlatform || shouldNotifyPlatform;
+    const base = alerted ? notifySnapshot(t, trainList, { delayMinutes: currentDelay }) : prev;
+    notifyMemory.set(idKey, {
+      ...base,
+      atPlatform: Boolean(t.atPlatform),
+      heldNotified,
+      fasterAlerted: shouldNotifyFaster ? [...fasterAlerted, fasterKey] : fasterAlerted,
+    });
   });
 }
 
@@ -1111,15 +1242,10 @@ async function toggleWatch(id) {
     // clearing it, so the next update only notifies on an actual change
     // (more delayed, less delayed, cancelled, back on time) rather than
     // firing immediately just because we pressed the bell.
-    const current = window.TrainTracker.trains.find((t) => trainKey(t) === idKey);
+    const trains = window.TrainTracker.trains || [];
+    const current = trains.find((t) => trainKey(t) === idKey);
     if (current) {
-      notifyMemory.set(idKey, { 
-        status: current.status, 
-        expected: current.expected,
-        delayMinutes: inferDelayMinutes(current) || 0,
-        platform: current.platform,
-        platformEstimated: current.platformEstimated,
-      });
+      notifyMemory.set(idKey, notifySnapshot(current, trains));
     } else {
       notifyMemory.delete(idKey);
     }
