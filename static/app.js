@@ -488,6 +488,20 @@ function applyProgressLineColor(listEl, points, startIdx) {
          border-radius: 50% !important; transform: translate(-50%, -50%) !important;
          z-index: 4 !important; box-sizing: border-box !important;
          transition: top 0.3s ease !important;
+         animation: train-position-ripple 3.5s ease-out infinite;
+      }
+      /* "Train is here" ripple: a disc starts at the ring's edge, grows to
+         about twice its size while fading out (~1.3s), then rests until the
+         next one. Drawn with box-shadow so it sits behind the white ring
+         without covering it. Uses the list's progress colour: green when
+         on time, red when late or cancelled. */
+      @keyframes train-position-ripple {
+         0%   { box-shadow: 0 0 0 0 color-mix(in srgb, var(--progress-color, var(--mint)) 80%, transparent); }
+         37%  { box-shadow: 0 0 0 8px color-mix(in srgb, var(--progress-color, var(--mint)) 0%, transparent); }
+         100% { box-shadow: 0 0 0 8px color-mix(in srgb, var(--progress-color, var(--mint)) 0%, transparent); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+         .train-progress-dot { animation: none !important; }
       }
       .custom-future-dot {
          position: absolute !important; left: ${TRACK_AXIS}px !important;
