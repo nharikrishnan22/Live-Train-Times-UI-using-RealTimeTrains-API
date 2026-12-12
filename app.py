@@ -264,9 +264,11 @@ def normalize_service_to_train(service, train_id):
         "uniqueIdentity": unique_identity,
         "_scheduled_dt": scheduled_dt,
         "_delay_minutes": delay_minutes,
-        # RTT's live "the train is physically at the platform" flag - see
-        # is_still_on_board().
-        "_at_platform": temporal_data.get("status") == "AT_PLATFORM",
+        # RTT's live "the train is physically at the platform" flag, at the
+        # boarding station. Public (no underscore) because the calling-points
+        # panel uses it to show the train's position before it departs; also
+        # keeps late trains on the board - see is_still_on_board().
+        "atPlatform": temporal_data.get("status") == "AT_PLATFORM",
     }
 
 
@@ -621,7 +623,7 @@ def is_still_on_board(train, now):
     departure minute has passed. The lookback window otherwise brings back
     trains that left without RTT recording it (their forecast stuck in the
     past) and cancelled trains whose time has gone."""
-    if train.get("_at_platform"):
+    if train.get("atPlatform"):
         return True
     expected_dt = train["_scheduled_dt"] + timedelta(minutes=train.get("_delay_minutes") or 0)
     comparison_now = now

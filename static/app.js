@@ -429,7 +429,7 @@ function getPointMinutes(point) {
   return timeToMinutes(str);
 }
 
-function applyProgressLineColor(listEl, points, startIdx) {
+function applyProgressLineColor(listEl, points, startIdx, atPlatform = false) {
   const originPoint = points[startIdx];
   const color = callingPointOnTimeColor(originPoint);
 
@@ -569,9 +569,17 @@ function applyProgressLineColor(listEl, points, startIdx) {
       };
 
       let dotY = 0;
+      let showTrainDot = true;
       if (anchorIdx === -1) {
-         const firstY = getVisualY(points[0]);
-         if (firstY !== null) dotY = Math.max(0, firstY - 20);
+         // Hasn't left its first stop yet. Only show where it is when RTT
+         // reports it standing at the platform (at the boarding station) -
+         // otherwise its position isn't known, so no circle at all.
+         if (atPlatform) {
+            const boardingY = getVisualY(points[startIdx]);
+            if (boardingY !== null) dotY = boardingY;
+         } else {
+            showTrainDot = false;
+         }
       } else if (anchorIdx === timePoints.length - 1) {
          const lastY = getVisualY(points[anchorIdx]);
          if (lastY !== null) dotY = lastY;
@@ -615,8 +623,12 @@ function applyProgressLineColor(listEl, points, startIdx) {
 
       // 3. Build Live Train Ring
       let trainDot = listEl.querySelector(".train-progress-dot");
-      if (!trainDot) { trainDot = document.createElement("div"); trainDot.className = "train-progress-dot"; listEl.appendChild(trainDot); }
-      trainDot.style.top = `${safeDotY}px`;
+      if (!showTrainDot) {
+        if (trainDot) trainDot.remove();
+      } else {
+        if (!trainDot) { trainDot = document.createElement("div"); trainDot.className = "train-progress-dot"; listEl.appendChild(trainDot); }
+        trainDot.style.top = `${safeDotY}px`;
+      }
 
       // 4. Update future dots. Text follows reported stop status, so a
       // forecast passing its time cannot fade an unconfirmed station.
@@ -676,7 +688,13 @@ function renderCallingPointsList(listEl, points, trainKeyStr = "") {
   }
 
   const segments = buildCallingPointSegments(points, startIdx, endIdx);
-  const refreshProgressLine = () => applyProgressLineColor(listEl, points, startIdx);
+  // Looked up on every refresh, so the circle appears as soon as the board's
+  // next update reports the train at the platform.
+  const isAtPlatform = () => {
+    const train = (window.TrainTracker.trains || []).find((t) => trainKey(t) === trainKeyStr);
+    return Boolean(train && train.atPlatform);
+  };
+  const refreshProgressLine = () => applyProgressLineColor(listEl, points, startIdx, isAtPlatform());
 
   segments.forEach((seg) => {
     if (seg.kind === "single") {
