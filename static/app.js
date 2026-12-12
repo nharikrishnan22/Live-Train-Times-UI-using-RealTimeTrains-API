@@ -143,9 +143,15 @@ function renderTrains(trains, container, isPip = false, errorMessage = null) {
     }
     card.querySelector(".card-time").textContent = t.time;
     card.querySelector(".card-dest").textContent = t.destination;
-    card.querySelector(".card-plat").textContent = t.platformEstimated
+    const platEl = card.querySelector(".card-plat");
+    platEl.textContent = t.platformEstimated
       ? `Est. ${t.platform}`
       : t.platform;
+    // RTT reports the train standing at the boarding station's platform:
+    // "Platform 4 · At platform", in the same style as the platform number.
+    if (t.atPlatform) {
+      platEl.append(" · At platform");
+    }
     renderOperatorBadge(card.querySelector(".card-operator"), t);
 
     const pill = card.querySelector(".status-pill");
