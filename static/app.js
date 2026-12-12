@@ -430,12 +430,6 @@ function minutesLate(scheduled, live) {
   return diff;
 }
 
-function getPointMinutes(point) {
-  if (!point) return null;
-  const str = extractClockTime(point.expected) || extractClockTime(point.time) || point.time;
-  return timeToMinutes(str);
-}
-
 function applyProgressLineColor(listEl, points, startIdx, atPlatform = false, lateAtPlatform = false) {
   const originPoint = points[startIdx];
   // Still at the platform past its departure time: late, whatever the
