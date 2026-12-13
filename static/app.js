@@ -487,6 +487,9 @@ function buildCallingPointSegments(points, startIdx, endIdx) {
 function callingPointOnTimeColor(point) {
   if (!point) return "var(--border)";
   if (point.status === "cancelled") return "var(--red)";
+  // Still standing past its departure time: this stop and every one ahead
+  // read "Delayed", station names included.
+  if (point.heldDelayed) return "var(--red)";
   const scheduled = timeToMinutes(point.time);
   const expected = timeToMinutes(extractClockTime(point.expected));
   if (scheduled == null || expected == null) return "var(--mint)";
@@ -512,10 +515,15 @@ function buildCallingPointLi(point) {
   note.classList.toggle("hidden", !point.isTerminated);
   const due = li.querySelector(".calling-point-due");
   const hasChangedTime = Boolean(point.liveTime && point.liveTime !== point.time);
+  const heldDelayed = Boolean(point.heldDelayed) && point.status !== "cancelled";
   if (point.status === "cancelled") {
     due.textContent = "Cancelled";
   } else if (["departed", "arrived"].includes(point.status) && point.actual) {
     due.textContent = point.actual;
+  } else if (heldDelayed) {
+    // RTT's times stop moving while a train is held, so there's no honest
+    // time to show - the same "Delayed" the card shows.
+    due.textContent = "Delayed";
   } else if (hasChangedTime) {
     due.textContent = point.liveTime;
   } else {
@@ -525,9 +533,9 @@ function buildCallingPointLi(point) {
   // gets the on-time colour. If the live value isn't a clock time we can
   // compare, keep treating the change as a warning.
   const lateBy = minutesLate(point.time, point.liveTime);
-  const isLate = hasChangedTime && (lateBy == null || lateBy > 0);
+  const isLate = heldDelayed || (hasChangedTime && (lateBy == null || lateBy > 0));
   due.classList.toggle("changed", isLate);
-  due.classList.toggle("early", hasChangedTime && !isLate);
+  due.classList.toggle("early", !heldDelayed && hasChangedTime && !isLate);
   li._points = [point]; // Store point data directly on the DOM node
   return li;
 }

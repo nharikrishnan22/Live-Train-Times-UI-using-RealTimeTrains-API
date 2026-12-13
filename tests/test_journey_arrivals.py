@@ -229,6 +229,11 @@ class AddJourneyArrivalsTests(unittest.TestCase):
         self.assertIsNone(train["heldAt"])
         self.assertEqual(train["arrivalSort"], "2026-12-13T02:08")
 
+    def test_held_up_the_line_waits_out_grace_period(self):
+        # Expected out of Leicester at 01:09: not held at 01:11, held at 01:12.
+        self.assertIsNone(self._held_up_the_line(1, 11)["heldAt"])
+        self.assertEqual(self._held_up_the_line(1, 12)["heldAt"], "Leicester")
+
     def test_rtt_time_still_reachable_is_kept(self):
         # Exp 02:45 at Long Eaton is still possible leaving Leicester now
         # (01:47 + 52 = 02:39), so RTT's time stands; arrival still moves.
