@@ -564,6 +564,23 @@ function applyProgressLineColor(listEl, points, startIdx, atPlatform = false, la
          }
       }
 
+      // The clock only says where the train should be by its forecasts, and
+      // RTT stops moving those while a train is held - so it can't be placed
+      // past the next stop it hasn't been recorded at. A stop it's standing
+      // at (arrived, not yet left) pins it there.
+      let reachedIdx = -1;
+      let heldIdx = -1;
+      points.forEach((p, i) => {
+         const left = p.status === "departed" || p.status === "arrived";
+         if (left || p.atPlatform || p.hasArrived) reachedIdx = i;
+         if (p.atPlatform || (p.hasArrived && !left)) heldIdx = i;
+      });
+      if (heldIdx < reachedIdx) heldIdx = -1;
+      const nextIdx = reachedIdx + 1;
+      if (heldIdx === -1 && anchorIdx >= nextIdx && nextIdx < points.length) heldIdx = nextIdx;
+      // Recorded further along than its forecasts suggest: start from there.
+      if (reachedIdx > anchorIdx) anchorIdx = reachedIdx;
+
       // Dynamically find the exact center of the text row based on its physical height
       const getVisualY = (pt) => {
          let node = items.find(c => c._points && c._points.length === 1 && c._points[0] === pt);
@@ -579,6 +596,9 @@ function applyProgressLineColor(listEl, points, startIdx, atPlatform = false, la
          // expected time has passed, and would otherwise slide down the line.
          const boardingY = getVisualY(points[startIdx]);
          if (boardingY !== null) dotY = boardingY;
+      } else if (heldIdx !== -1) {
+         const heldY = getVisualY(points[heldIdx]);
+         if (heldY !== null) dotY = heldY;
       } else if (anchorIdx === -1) {
          // Hasn't left its first stop and isn't at the platform, so its
          // position isn't known - no circle at all.
@@ -594,7 +614,8 @@ function applyProgressLineColor(listEl, points, startIdx, atPlatform = false, la
 
          if (anchorY !== null && nextY !== null) {
             const timeDiff = nextPt.mins - anchorPt.mins;
-            if (anchorY === nextY || timeDiff <= 0) {
+            // !(> 0) also catches a stop with no live time (NaN).
+            if (anchorY === nextY || !(timeDiff > 0)) {
                dotY = anchorY;
             } else {
                const ratio = (currentMinutes - anchorPt.mins) / timeDiff;

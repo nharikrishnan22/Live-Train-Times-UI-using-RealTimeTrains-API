@@ -507,6 +507,11 @@ def normalize_calling_point(location, now, current_short_codes=None, to_short_co
         "arrivalLiveTime": (arrival_live_dt.strftime("%H:%M")
                             if arrival_live_dt and not arrival_cancelled else None),
         "arrivalCancelled": arrival_cancelled,
+        # Where the train really is, independent of the clock: RTT's forecasts
+        # go stale while a train is held, so the panel places the train by
+        # these rather than letting it run on by its forecast times.
+        "atPlatform": temporal_data.get("status") == "AT_PLATFORM",
+        "hasArrived": bool(arrival_block and arrival_block.get("realtimeActual")),
         "_scheduled_dt": scheduled_dt,
     }
 

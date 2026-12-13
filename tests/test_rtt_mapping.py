@@ -287,6 +287,31 @@ class CallingPointTests(unittest.TestCase):
         self.assertEqual(point["actual"], "19:01")
         self.assertEqual(point["expected"], "19:01")
 
+    def test_train_held_at_an_earlier_stop_is_flagged_there(self):
+        # Real RTT data: held at Leicester well past its (stale) forecast.
+        point = normalize_calling_point({
+            "location": {"description": "Leicester"},
+            "temporalData": {
+                "arrival": {
+                    "scheduleAdvertised": "2026-12-12T23:42:00",
+                    "realtimeActual": "2026-12-13T01:09:00",
+                },
+                "departure": {
+                    "scheduleAdvertised": "2026-12-12T23:43:00",
+                    "realtimeForecast": "2026-12-13T01:09:00",
+                },
+                "status": "AT_PLATFORM",
+            },
+        }, datetime(2026, 12, 13, 1, 47))
+        self.assertTrue(point["atPlatform"])
+        self.assertTrue(point["hasArrived"])
+        self.assertEqual(point["status"], "future")
+
+    def test_stop_not_yet_reached_is_not_flagged(self):
+        point = self.point({"realtimeForecast": "2026-10-06T11:55:00"}, block="arrival")
+        self.assertFalse(point["atPlatform"])
+        self.assertFalse(point["hasArrived"])
+
     def test_cancelled_departure_without_recorded_arrival_is_not_reached(self):
         point = normalize_calling_point({
             "location": {"description": "Banbury"},
