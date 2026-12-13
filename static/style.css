@@ -266,7 +266,7 @@ body {
   list-style: none;
   margin: 0;
   padding: 6px;
-  max-height: 220px;
+  max-height: 280px;
   overflow-y: auto;
   display: none;
 }
@@ -285,6 +285,38 @@ body {
 
 .suggestions li:hover {
   background: var(--mint-bg);
+}
+
+.suggestions li.suggestions-heading {
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  cursor: default;
+}
+
+.suggestions li.suggestions-heading:hover {
+  background: none;
+}
+
+.suggestions li.suggestion-route {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* Popular routes: as wide as the longest route, not just the box. The To
+   box's list grows leftwards so it stays on screen. */
+.suggestions.popular {
+  right: auto;
+  width: max-content;
+  max-width: calc(100vw - 48px);
+}
+
+#to-suggestions.popular {
+  left: auto;
+  right: 0;
 }
 
 .swap-btn {
