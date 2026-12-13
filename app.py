@@ -77,9 +77,6 @@ def check_production_config():
 
 RTT_BASE_URL = os.getenv("RTT_BASE_URL", "https://data.rtt.io").rstrip("/")
 RTT_NAMESPACE = os.getenv("RTT_NAMESPACE", "gb-nr")
-# Plain short code, e.g. "RDG" - the namespace is already part of the URL
-# path (/{RTT_NAMESPACE}/location), so it must NOT be repeated here.
-RTT_LOCATION_CODE = os.getenv("RTT_LOCATION_CODE", "NRW")
 # Credential used to obtain a short-lived access token from
 # /api/get_access_token. This is NOT the token sent to the location
 # endpoint directly - see fetch_access_token() below.
@@ -90,7 +87,6 @@ RTT_ACCESS_TOKEN_URL = os.getenv(
     "RTT_ACCESS_TOKEN_URL", f"{RTT_BASE_URL}/api/get_access_token"
 )
 RTT_TIME_WINDOW = int(os.getenv("RTT_TIME_WINDOW", "360"))
-RTT_FILTER_DESTINATION = os.getenv("RTT_FILTER_DESTINATION", "LST")
 RTT_TIME_FROM = os.getenv("RTT_TIME_FROM")
 # How far back each board request starts. Without it RTT only returns
 # services timed from "now", so a train that's late leaving - still sitting
@@ -128,24 +124,6 @@ _access_token = None
 stops_lock = threading.RLock()
 _stops_cache = None
 
-# The route a visitor sees before they've picked one (or when the route
-# their browser remembered is no longer valid), from the RTT_LOCATION_CODE /
-# RTT_FILTER_DESTINATION settings.
-def _initial_route_code(value):
-    """Strip a leading "<namespace>:" prefix and uppercase, for reading the
-    default route from settings before strip_namespace_prefix exists."""
-    if not value:
-        return value
-    prefix = f"{RTT_NAMESPACE}:"
-    if value.startswith(prefix):
-        value = value[len(prefix):]
-    return value.upper()
-
-
-DEFAULT_ROUTE = {
-    "from": _initial_route_code(RTT_LOCATION_CODE),
-    "to": _initial_route_code(RTT_FILTER_DESTINATION),
-}
 
 
 def expected_text(status, scheduled_dt, delay_minutes):
@@ -334,16 +312,13 @@ def strip_namespace_prefix(code):
     return code
 
 
-def default_route():
-    return dict(DEFAULT_ROUTE)
 
 
-def build_rtt_params(now=None, route=None):
-    """Build RTT query params for a from/to route (the default route if none)."""
+def build_rtt_params(route, now=None):
+    """Build RTT query params for a from/to route."""
     if now is None:
         now = datetime.now()
 
-    route = route or default_route()
     params = {
         "code": strip_namespace_prefix(route["from"]),
         "filterTo": strip_namespace_prefix(route["to"]),
@@ -478,7 +453,7 @@ def get_access_token(force_refresh=False):
         return _access_token
 
 
-def fetch_rtt_services(route=None):
+def fetch_rtt_services(route):
     """Fetch services from the RTT location endpoint, refreshing the access token once if it's stale."""
     params = build_rtt_params(route=route)
     url = f"{RTT_BASE_URL}/{RTT_NAMESPACE}/location?{urlencode(params)}"
@@ -877,11 +852,10 @@ def add_journey_arrivals(train_list, from_code, to_code):
     return train_list
 
 
-def with_journey_arrivals(train_list, route=None):
-    """add_journey_arrivals() for a route's board (the default route if none).
+def with_journey_arrivals(train_list, route):
+    """add_journey_arrivals() for a route's board.
     Kept out of fetch_and_normalize_trains() so the board itself never waits
     on, or fails because of, the extra per-train lookups."""
-    route = route or default_route()
     return add_journey_arrivals(train_list, route.get("from"), route.get("to"))
 
 
@@ -1377,16 +1351,18 @@ BUSY_MESSAGE = "Too many routes are being tracked right now - please try again i
 
 @socketio.on("connect")
 def on_connect(auth=None):
-    """A tab connects with the route it last showed (remembered in the
-    browser), or gets the default route."""
+    """A tab connects with the route it last showed, remembered in the
+    browser. A first visit (or a remembered route that's no longer valid)
+    has no route: the page asks where they're travelling, and nothing is
+    fetched until they pick one."""
     route = None
     if isinstance(auth, dict) and auth.get("route"):
         route, _ = _clean_route(auth["route"])
-    if route is None or not _show_route(request.sid, route):
-        fallback, _ = _clean_route(default_route())
-        fallback = fallback or default_route()
-        if not _show_route(request.sid, fallback):
-            socketio.emit("route_error", {"message": BUSY_MESSAGE}, to=request.sid)
+    if route is None:
+        socketio.emit("no_route", to=request.sid)
+    elif not _show_route(request.sid, route):
+        socketio.emit("no_route", to=request.sid)
+        socketio.emit("route_error", {"message": BUSY_MESSAGE}, to=request.sid)
 
 
 @socketio.on("disconnect")

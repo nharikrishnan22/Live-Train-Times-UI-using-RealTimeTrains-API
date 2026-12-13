@@ -49,11 +49,14 @@ class RouteBoardTests(unittest.TestCase):
         auth = {"route": route} if route else None
         return app.socketio.test_client(app.app, auth=auth)
 
-    def test_new_tab_gets_default_route(self):
-        client = self.connect()
-        [route] = events(client, "route_updated")
-        self.assertEqual((route["from"], route["to"]), (app.DEFAULT_ROUTE["from"], app.DEFAULT_ROUTE["to"]))
-        client.disconnect()
+    def test_first_visit_has_no_route_and_fetches_nothing(self):
+        for auth_route in (None, {"from": "YRK", "to": "ZZZ"}):
+            client = self.connect(auth_route)
+            received = [m["name"] for m in client.get_received()]
+            self.assertEqual(received, ["no_route"], auth_route)
+            client.disconnect()
+        self.assertEqual(self.fetches, [])
+        self.assertEqual(app.boards, {})
 
     def test_tab_comes_back_to_its_remembered_route(self):
         client = self.connect({"from": "YRK", "to": "LDS"})

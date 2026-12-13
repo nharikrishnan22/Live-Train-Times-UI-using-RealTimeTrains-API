@@ -59,6 +59,9 @@ window.TrainTracker = {
   pendingRoute: null,
   // The route the departures on screen belong to.
   dataRoute: null,
+  // True until this tab has a route: a first visit starts with blank
+  // stations and asks where they're travelling instead of showing a board.
+  noRoute: false,
   // The currently-confirmed route, keyed by station description since that's
   // what calling points are labelled with. Used to trim the calling-points
   // panel down to the user's actual journey (see renderCallingPointsList).
@@ -138,12 +141,32 @@ function refreshViews() {
   if (window.__pipRender) window.__pipRender();
 }
 
+// Shown before a route has been picked.
+function renderNoRoute(container, isPip) {
+  const wrap = document.createElement("div");
+  wrap.className = isPip ? "no-route no-route-pip" : "no-route";
+  wrap.innerHTML = `
+    <div class="no-route-icon" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="5" y="3" width="14" height="13" rx="3"></rect><path d="M5 10h14M9 20l-2 2M15 20l2 2"></path>
+      </svg>
+    </div>
+    <p class="no-route-title">Where are you travelling?</p>
+  `;
+  container.appendChild(wrap);
+}
+
 function renderTrains(trains, container, isPip = false, errorMessage = null) {
   container.innerHTML = "";
   container.setAttribute("aria-busy", window.TrainTracker.pendingRoute ? "true" : "false");
 
   if (window.TrainTracker.pendingRoute) {
     renderSkeletonCards(container);
+    return;
+  }
+
+  if (window.TrainTracker.noRoute) {
+    renderNoRoute(container, isPip);
     return;
   }
 
@@ -1968,7 +1991,25 @@ routeForm.addEventListener("submit", (e) => {
   refreshViews();
 });
 
+socket.on("no_route", () => {
+  // First visit, or the remembered route is no longer valid: start blank.
+  const tracker = window.TrainTracker;
+  tracker.noRoute = true;
+  tracker.pendingRoute = null;
+  tracker.dataRoute = null;
+  try {
+    localStorage.removeItem(ROUTE_STORAGE_KEY);
+  } catch (err) {
+    /* nothing saved to clear */
+  }
+  routeSubtitle.textContent = "";
+  routeSubtitle.classList.add("hidden");
+  tracker.setTrains([]);
+});
+
 socket.on("route_updated", (route) => {
+  window.TrainTracker.noRoute = false;
+  routeSubtitle.classList.remove("hidden");
   // The server has put this tab on a route (on connecting, or after a
   // route change): show the skeleton until its departures arrive, unless
   // the departures already on screen are this route's (e.g. a reconnect).

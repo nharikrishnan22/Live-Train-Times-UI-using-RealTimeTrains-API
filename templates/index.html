@@ -13,7 +13,7 @@
       <span class="dot"></span>
       <div>
         <h1>Departures</h1>
-        <p class="route-subtitle" id="route-subtitle">Loading route…</p>
+        <p class="route-subtitle hidden" id="route-subtitle"></p>
       </div>
     </div>
     <div class="header-actions">
@@ -45,7 +45,7 @@
     <form id="route-form" class="route-form" autocomplete="off">
       <div class="route-field">
         <label for="from-input">From</label>
-        <input type="text" id="from-input" placeholder="e.g. Reading" />
+        <input type="text" id="from-input" />
         <input type="hidden" id="from-code" />
         <ul class="suggestions" id="from-suggestions"></ul>
       </div>
@@ -54,7 +54,7 @@
 
       <div class="route-field">
         <label for="to-input">To</label>
-        <input type="text" id="to-input" placeholder="e.g. London Paddington" />
+        <input type="text" id="to-input" />
         <input type="hidden" id="to-code" />
         <ul class="suggestions" id="to-suggestions"></ul>
       </div>
