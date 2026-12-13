@@ -158,13 +158,6 @@ function renderTrains(trains, container, isPip = false, errorMessage = null) {
     }
     renderOperatorBadge(card.querySelector(".card-operator"), t);
 
-    if (retryDeadline !== null) {
-      const retry = document.createElement("div");
-      retry.className = "card-retry";
-      retry.textContent = cardRetryText(retrySecondsLeft());
-      card.querySelector(".card-main").appendChild(retry);
-    }
-
     const pill = card.querySelector(".status-pill");
     pill.textContent = t.expected;
     pill.className = `status-pill ${statusClass(t.status)}`;
@@ -192,41 +185,6 @@ function renderBoard() {
 
 let feedErrorFrame = null;
 
-// While RTT has us rate limited: the performance.now() time we can retry
-// at, otherwise null. Every departure card counts down to it.
-let retryDeadline = null;
-let cardRetryTimer = null;
-
-function retrySecondsLeft() {
-  return Math.max(0, Math.ceil((retryDeadline - performance.now()) / 1000));
-}
-
-function cardRetryText(secondsLeft) {
-  if (secondsLeft <= 0) return "Retrying now…";
-  const unit = secondsLeft === 1 ? "second" : "seconds";
-  return `Retrying in ${secondsLeft} ${unit}…`;
-}
-
-// Refreshes the countdown on every card, here and in the mini player window.
-// Runs on a timer rather than animation frames: frames stop while this tab
-// is hidden, but the mini player can still be on screen.
-function updateCardRetries() {
-  if (retryDeadline === null) return;
-  const text = cardRetryText(retrySecondsLeft());
-  [document, window.__pipDocument].filter(Boolean).forEach((doc) => {
-    doc.querySelectorAll(".card-retry").forEach((el) => {
-      if (el.textContent !== text) el.textContent = text;
-    });
-  });
-}
-
-function setRetryDeadline(retryAfter) {
-  clearInterval(cardRetryTimer);
-  cardRetryTimer = null;
-  retryDeadline = retryAfter == null ? null : performance.now() + retryAfter * 1000;
-  if (retryDeadline !== null) cardRetryTimer = setInterval(updateCardRetries, 250);
-}
-
 function retryMessage(secondsLeft) {
   if (secondsLeft <= 0) return "Too many requests, retrying now…";
   const unit = secondsLeft === 1 ? "second" : "seconds";
@@ -237,7 +195,6 @@ function retryMessage(secondsLeft) {
 // (HTTP 429): the seconds left and the whole Retry-After wait. Both are
 // relative, so the countdown doesn't depend on this computer's clock.
 function updateFeedErrorBanner(message, retryAfter = null, retryTotal = null) {
-  setRetryDeadline(message ? retryAfter : null);
   const el = document.getElementById("feed-error");
   if (!el) return;
   cancelAnimationFrame(feedErrorFrame);
@@ -855,7 +812,12 @@ async function loadCallingPoints(uniqueIdentity) {
     const res = await fetch(`/api/calling-points/${encodeURIComponent(uniqueIdentity)}`);
     const data = await res.json();
     if (!res.ok) {
-      throw new Error((data && data.error) || "Couldn't load calling points.");
+      const err = new Error((data && data.error) || "Couldn't load calling points.");
+      if (res.status === 429) {
+        const header = Number(res.headers.get("Retry-After"));
+        err.retryAfter = header > 0 ? header : Number(data && data.retryAfter) || 5;
+      }
+      throw err;
     }
     callingPointsCache.set(cacheKey, { points: data.points || [], fetchedAt: Date.now() });
     return data.points || [];
@@ -863,6 +825,54 @@ async function loadCallingPoints(uniqueIdentity) {
 
   callingPointsInFlight.set(cacheKey, request);
   return request;
+}
+
+// Calling-points panels waiting out a 429, by card key: when to try again
+// (a performance.now() time) and whether the panel shows the countdown (it
+// doesn't when older stops are on screen). Kept off the DOM because the
+// board re-renders every panel on each update.
+const callingPointsRetries = new Map();
+let callingPointsRetryTimer = null;
+
+function liveCallingPointsCard(key) {
+  return boardRows.querySelector(`.card[data-id="${CSS.escape(key)}"]`);
+}
+
+function showCallingPointsRetry(key) {
+  const retry = callingPointsRetries.get(key);
+  const card = liveCallingPointsCard(key);
+  if (!retry || !retry.showStatus || !card) return;
+  const statusEl = card.querySelector(".calling-points-status");
+  const secondsLeft = Math.max(0, Math.ceil((retry.at - performance.now()) / 1000));
+  const text = retryMessage(secondsLeft);
+  if (statusEl.textContent !== text) statusEl.textContent = text;
+  statusEl.classList.remove("hidden");
+}
+
+function tickCallingPointsRetries() {
+  for (const [key, retry] of callingPointsRetries) {
+    if (!expandedCallingPoints.has(key)) {
+      callingPointsRetries.delete(key);
+    } else if (performance.now() >= retry.at) {
+      callingPointsRetries.delete(key);
+      const card = liveCallingPointsCard(key);
+      if (card) openCallingPoints(card, key);
+    } else {
+      showCallingPointsRetry(key);
+    }
+  }
+  if (callingPointsRetries.size === 0) {
+    clearInterval(callingPointsRetryTimer);
+    callingPointsRetryTimer = null;
+  }
+}
+
+function startCallingPointsRetry(key, retryAfter, showStatus) {
+  callingPointsRetries.set(key, { at: performance.now() + retryAfter * 1000, showStatus });
+  showCallingPointsRetry(key);
+  if (!callingPointsRetryTimer) {
+    callingPointsRetryTimer = setInterval(tickCallingPointsRetries, 250);
+  }
 }
 
 async function openCallingPoints(card, key) {
@@ -895,6 +905,19 @@ async function openCallingPoints(card, key) {
   // the list to "Loading…" collapses the panel's height and throws the
   // page's scroll position back to the top.
   const stale = cachedCallingPoints(uniqueIdentity, { allowStale: true });
+
+  // Still waiting out a 429: keep counting down (or keep the older stops)
+  // rather than asking again every time the board re-renders.
+  if (callingPointsRetries.has(key)) {
+    listEl.innerHTML = "";
+    if (stale) {
+      statusEl.classList.add("hidden");
+      renderCallingPointsList(listEl, stale, key);
+    }
+    showCallingPointsRetry(key);
+    return;
+  }
+
   if (stale) {
     statusEl.classList.add("hidden");
     renderCallingPointsList(listEl, stale, key);
@@ -917,6 +940,11 @@ async function openCallingPoints(card, key) {
     liveStatus.classList.add("hidden");
     renderCallingPointsList(liveList, points, key);
   } catch (err) {
+    // Rate limited: count down to the Retry-After, then load again by itself.
+    if (err.retryAfter && expandedCallingPoints.has(key)) {
+      startCallingPointsRetry(key, err.retryAfter, !stale);
+      return;
+    }
     // A failed background refresh leaves the last known stops in place
     // rather than swapping them for an error.
     if (stale) return;
@@ -931,6 +959,7 @@ function closeCallingPoints(card, key) {
   wrap.classList.add("hidden");
   if (toggle) toggle.setAttribute("aria-expanded", "false");
   expandedCallingPoints.delete(key);
+  callingPointsRetries.delete(key);
 }
 
 // Delegated so it keeps working as rows re-render every update

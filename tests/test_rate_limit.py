@@ -73,6 +73,14 @@ class RateLimitTests(unittest.TestCase):
         # A limit tripped by a per-train lookup never shortens the usual interval.
         self.assertEqual(app.next_refresh_delay(False), app.REFRESH_SECONDS)
 
+    def test_calling_points_429_tells_page_how_long_to_wait(self):
+        app._start_rate_limit(2.2)
+        response = app.app.test_client().get("/api/calling-points/gb-nr:A1:2026-12-13")
+        self.assertEqual(response.status_code, 429)
+        # Rounded up, so the page never reaches zero before RTT is ready.
+        self.assertEqual(response.headers["Retry-After"], "3")
+        self.assertEqual(response.get_json(), {"error": "Too many requests", "retryAfter": 3})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,7 @@ real rail API (e.g. National Rail, Amtrak, GTFS-RT) whenever you're ready.
 """
 
 import json
+import math
 import os
 import threading
 import time
@@ -1073,8 +1074,10 @@ def api_calling_points(unique_identity):
         )
     except RttRateLimitedError as exc:
         print(f"[calling-points] {unique_identity} failed: {exc}", flush=True)
-        wait = max(1, round(rate_limit_remaining()) or round(exc.retry_after))
-        response = jsonify({"error": f"Too many requests, try again in {wait} seconds."})
+        # Rounded up so the page never counts down to zero before RTT will
+        # take requests again; the page does the counting from here.
+        wait = max(1, math.ceil(rate_limit_remaining() or exc.retry_after))
+        response = jsonify({"error": "Too many requests", "retryAfter": wait})
         response.headers["Retry-After"] = str(wait)
         return response, 429
     except Exception as exc:
