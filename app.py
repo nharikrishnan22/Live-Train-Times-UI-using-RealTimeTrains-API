@@ -1,15 +1,23 @@
 """
-Train Tracker - Flask + Flask-SocketIO backend
-Simulates live train departure data and pushes updates to connected
-clients in real time. Swap `generate_trains()` / `tick()` out for a
-real rail API (e.g. National Rail, Amtrak, GTFS-RT) whenever you're ready.
+Train Tracker - Flask + Flask-SocketIO backend.
+
+Shows live departures between two stations from the Realtime Trains (RTT)
+API. Each visitor picks their own route; everyone watching the same route
+shares one board (one set of RTT requests), refreshed in the background and
+pushed to them over Socket.IO.
+
+Run locally with `python app.py`; in production use wsgi.py under gunicorn
+(see the README's Deploying section).
 """
 
 import json
+import logging
 import math
 import os
+import re
 import threading
 import time
+from collections import deque
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -18,25 +26,54 @@ from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from urllib.parse import urlencode
 
-print("[1/5] Python starting, imports beginning...", flush=True)
-
-from flask import Flask, jsonify, render_template, request
-from flask_socketio import SocketIO
-
-print("[2/5] Flask + Flask-SocketIO imported OK", flush=True)
-
-# RTT_TOKEN is the only secret we load from a .env file (via python-dotenv).
-# Everything else stays a regular env var / default, set directly in the
-# shell or deployment environment rather than in .env.
 from dotenv import load_dotenv
+from flask import Flask, jsonify, render_template, request
+from flask_socketio import SocketIO, join_room, leave_room
+from werkzeug.middleware.proxy_fix import ProxyFix
 
+# Settings come from environment variables; a local .env file (gitignored)
+# fills in any that aren't set, which is how RTT_TOKEN is kept out of git.
 load_dotenv()
 
-app = Flask(__name__)
-app.config["SECRET_KEY"] = os.getenv("SECRET_KEY", "train-tracker-dev-secret")
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
 
-print("[3/5] Flask app + SocketIO object created OK", flush=True)
+def _env_flag(name, default="false"):
+    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+log = logging.getLogger("train_tracker")
+
+# "production" turns on the checks a public deployment needs (see
+# check_production_config); anything else is local development.
+APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
+IS_PRODUCTION = APP_ENV == "production"
+DEV_SECRET_KEY = "train-tracker-dev-secret"
+
+app = Flask(__name__)
+app.config["SECRET_KEY"] = os.getenv("SECRET_KEY", DEV_SECRET_KEY)
+# Behind a hosting platform's HTTPS proxy, take the visitor's address and
+# scheme from its X-Forwarded-* headers - for the per-visitor request limits
+# and Socket.IO's same-origin check. Only set this when a proxy is in front:
+# otherwise anyone could fake those headers.
+if _env_flag("TRUST_PROXY"):
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+
+# Browsers may only open a Socket.IO connection from this site itself unless
+# CORS_ALLOWED_ORIGINS lists other origins (comma separated).
+_cors_origins = [o.strip() for o in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",") if o.strip()]
+socketio = SocketIO(app, cors_allowed_origins=_cors_origins or None, async_mode="threading")
+
+
+def check_production_config():
+    """Refuse to start a production server with settings that are only safe
+    on your own computer."""
+    if IS_PRODUCTION and app.config["SECRET_KEY"] == DEV_SECRET_KEY:
+        raise RuntimeError("APP_ENV=production needs SECRET_KEY set to a long random value.")
+    if not os.getenv("RTT_TOKEN"):
+        log.warning("RTT_TOKEN is not set - boards will show no departures.")
 
 RTT_BASE_URL = os.getenv("RTT_BASE_URL", "https://data.rtt.io").rstrip("/")
 RTT_NAMESPACE = os.getenv("RTT_NAMESPACE", "gb-nr")
@@ -71,19 +108,6 @@ RTT_DETAILED = os.getenv("RTT_DETAILED", "true").lower() == "true"
 HELD_GRACE_MINUTES = 2
 RTT_STOPS_URL = os.getenv("RTT_STOPS_URL", f"{RTT_BASE_URL}/data/stops")
 
-state_lock = threading.RLock()
-trains = []
-
-# Tracks the most recent refresh failure message (or None if the last
-# refresh succeeded). Lets new connections know the board may be showing
-# stale data, without ever having to clear `trains` just because a fetch
-# failed.
-refresh_error_lock = threading.RLock()
-last_refresh_error = None
-# Total length of the current rate-limit wait, from RTT's Retry-After, so
-# clients that connect part-way through can draw how much of it has passed.
-last_retry_total = None
-
 # RTT answers HTTP 429 when we've asked too often, with a Retry-After header
 # saying how long to back off. Until this monotonic deadline passes, every
 # RTT request fails straight away without touching the network, so the
@@ -104,13 +128,12 @@ _access_token = None
 stops_lock = threading.RLock()
 _stops_cache = None
 
-# The route currently shown on the board. Starts from the RTT_LOCATION_CODE /
-# RTT_FILTER_DESTINATION env defaults, and can be changed live by any
-# connected client via the "set_route" socket event - the whole board is
-# shared, so this updates what everyone sees.
+# The route a visitor sees before they've picked one (or when the route
+# their browser remembered is no longer valid), from the RTT_LOCATION_CODE /
+# RTT_FILTER_DESTINATION settings.
 def _initial_route_code(value):
-    """Strip a leading "<namespace>:" prefix and uppercase, for seeding
-    current_route from env defaults before strip_namespace_prefix exists."""
+    """Strip a leading "<namespace>:" prefix and uppercase, for reading the
+    default route from settings before strip_namespace_prefix exists."""
     if not value:
         return value
     prefix = f"{RTT_NAMESPACE}:"
@@ -119,12 +142,9 @@ def _initial_route_code(value):
     return value.upper()
 
 
-route_lock = threading.RLock()
-current_route = {
+DEFAULT_ROUTE = {
     "from": _initial_route_code(RTT_LOCATION_CODE),
     "to": _initial_route_code(RTT_FILTER_DESTINATION),
-    "from_description": None,
-    "to_description": None,
 }
 
 
@@ -314,25 +334,16 @@ def strip_namespace_prefix(code):
     return code
 
 
-def get_current_route():
-    with route_lock:
-        return dict(current_route)
+def default_route():
+    return dict(DEFAULT_ROUTE)
 
 
-def set_current_route(from_code, to_code, from_description=None, to_description=None):
-    with route_lock:
-        current_route["from"] = from_code
-        current_route["to"] = to_code
-        current_route["from_description"] = from_description
-        current_route["to_description"] = to_description
-
-
-def build_rtt_params(now=None):
-    """Build RTT query params for the currently selected from/to route."""
+def build_rtt_params(now=None, route=None):
+    """Build RTT query params for a from/to route (the default route if none)."""
     if now is None:
         now = datetime.now()
 
-    route = get_current_route()
+    route = route or default_route()
     params = {
         "code": strip_namespace_prefix(route["from"]),
         "filterTo": strip_namespace_prefix(route["to"]),
@@ -467,9 +478,9 @@ def get_access_token(force_refresh=False):
         return _access_token
 
 
-def fetch_rtt_services():
+def fetch_rtt_services(route=None):
     """Fetch services from the RTT location endpoint, refreshing the access token once if it's stale."""
-    params = build_rtt_params()
+    params = build_rtt_params(route=route)
     url = f"{RTT_BASE_URL}/{RTT_NAMESPACE}/location?{urlencode(params)}"
 
     token = get_access_token()
@@ -600,7 +611,7 @@ def fetch_calling_points(unique_identity, current_short_codes=None, to_short_cod
     RTT's /rtt/service lookup, keyed by its uniqueIdentity (e.g.
     "gb-nr:C82320:2026-07-26" - namespace:identity:departureDate, taken
     straight from that service's scheduleMetadata.uniqueIdentity)."""
-    url = f"{RTT_BASE_URL}/rtt/service?uniqueIdentity={unique_identity}"
+    url = f"{RTT_BASE_URL}/rtt/service?{urlencode({'uniqueIdentity': unique_identity}, safe=':')}"
 
     token = get_access_token()
     try:
@@ -833,7 +844,7 @@ def add_journey_arrivals(train_list, from_code, to_code):
         try:
             return journey_arrival(train["uniqueIdentity"], from_code, to_code)
         except Exception as exc:
-            print(f"[journey] {train.get('uniqueIdentity')} arrival lookup failed: {exc}", flush=True)
+            log.warning("[journey] %s arrival lookup failed: %s", train.get("uniqueIdentity"), exc)
             return None
 
     if not train_list or not from_code or not to_code:
@@ -866,11 +877,11 @@ def add_journey_arrivals(train_list, from_code, to_code):
     return train_list
 
 
-def with_journey_arrivals(train_list):
-    """add_journey_arrivals() for the route currently on the board. Kept
-    out of fetch_and_normalize_trains() so the board itself never waits on,
-    or fails because of, the extra per-train lookups."""
-    route = get_current_route()
+def with_journey_arrivals(train_list, route=None):
+    """add_journey_arrivals() for a route's board (the default route if none).
+    Kept out of fetch_and_normalize_trains() so the board itself never waits
+    on, or fails because of, the extra per-train lookups."""
+    route = route or default_route()
     return add_journey_arrivals(train_list, route.get("from"), route.get("to"))
 
 
@@ -910,23 +921,12 @@ def get_stops(force_refresh=False):
             try:
                 _stops_cache = fetch_stops_from_api()
             except Exception as exc:
-                print(f"[stops] Unable to fetch station list: {exc}", flush=True)
+                log.warning("[stops] Unable to fetch station list: %s", exc)
                 if _stops_cache is None:
                     _stops_cache = []
         return _stops_cache
 
 
-def initialize_route_descriptions():
-    """Backfill from/to_description for the default route once the station list is available."""
-    stops = get_stops()
-    if not stops:
-        return
-    by_code = {s["shortCode"].upper(): s["description"] for s in stops}
-    with route_lock:
-        if not current_route["from_description"]:
-            current_route["from_description"] = by_code.get(current_route["from"])
-        if not current_route["to_description"]:
-            current_route["to_description"] = by_code.get(current_route["to"])
 
 
 def has_departed(service):
@@ -983,9 +983,9 @@ def is_still_on_board(train, now):
     return not _expected_departure_passed(train, now)
 
 
-def fetch_and_normalize_trains():
+def fetch_and_normalize_trains(route=None):
     now = _board_now()
-    services = [s for s in fetch_rtt_services() if not has_departed(s)]
+    services = [s for s in fetch_rtt_services(route) if not has_departed(s)]
     candidates = [normalize_service_to_train(service, 0) for service in services]
     # Filter before taking the first 10, so gone trains don't use up slots.
     candidates = [mark_overdue_at_platform(t, now) for t in candidates if is_still_on_board(t, now)]
@@ -1006,98 +1006,189 @@ def fetch_and_normalize_trains():
 
 RATE_LIMIT_MESSAGE = "Too many requests"
 REFRESH_ERROR_MESSAGE = "Live departures temporarily unavailable - retrying..."
+NO_TOKEN_MESSAGE = "RTT_TOKEN is not configured."
 REFRESH_SECONDS = 30
+# How many different routes can be live at once. Every live route costs RTT
+# requests from the one shared token, so this caps the total however many
+# people are using the site.
+MAX_ACTIVE_ROUTES = int(os.getenv("MAX_ACTIVE_ROUTES", "10"))
+# A route nobody is watching any more is kept this long (so a quick reload
+# comes back to its departures straight away), then dropped.
+IDLE_ROUTE_SECONDS = 300
 
 
-def _set_refresh_error(message, retry_total=None):
-    global last_refresh_error, last_retry_total
-    with refresh_error_lock:
-        last_refresh_error = message
-        last_retry_total = retry_total
-
-
-def _record_refresh_failure(exc):
-    if isinstance(exc, RttRateLimitedError):
-        _set_refresh_error(RATE_LIMIT_MESSAGE, exc.retry_after)
-    else:
-        _set_refresh_error(REFRESH_ERROR_MESSAGE)
-
-
-def feed_status():
-    """The error fields sent with every train_update. While RTT has us rate
-    limited, retryAfter is the seconds left (worked out at send time, so a
-    client's own clock doesn't matter) and retryTotal the whole wait."""
-    with refresh_error_lock:
-        error, total = last_refresh_error, last_retry_total
-    status = {"error": error, "retryAfter": None, "retryTotal": None}
-    if total is not None:
-        status["retryAfter"] = round(rate_limit_remaining(), 1)
-        status["retryTotal"] = total
-    return status
-
-
-def route_codes(route=None):
+def route_codes(route):
     """The from/to codes a board of trains belongs to, sent with every
     train_update so the page can tell a new route's departures from a slower
     refresh of the old one that lands after the switch."""
-    route = route or get_current_route()
     return {"from": route.get("from"), "to": route.get("to")}
 
 
-def refresh_and_broadcast():
-    """Fetch the latest trains for the current route and push them to every client.
+def route_room(route):
+    """The Socket.IO room for everyone watching one route."""
+    return f"route:{route['from']}>{route['to']}"
 
-    On failure, the existing `trains` cache is left untouched - a transient
-    RTT/token error should not wipe a board that already has good data on
-    it. tick() retries on its own, so that doubles as a silent retry.
-    Clients are told about the error via the "error" field so they can show
-    a subtle notice, but they keep rendering whatever `trains` already
-    contains. Only when there's no cached data at all (e.g. a fresh page
-    load during an outage) does the error actually read as "no data".
 
-    Returns True when RTT has rate limited us, so tick() knows to wait out
-    the Retry-After instead of its usual interval.
+class Board:
+    """The departures for one from/to route, shared by everyone watching it.
+
+    A failed refresh leaves `trains` as it was - a transient RTT/token error
+    should not wipe a board that already has good data on it; the next
+    refresh retries. Viewers are told about the error through feed_status()
+    so they can show a notice while still seeing the last good departures.
     """
-    route = route_codes()
-    try:
-        normalized = with_journey_arrivals(fetch_and_normalize_trains())
-        with state_lock:
-            # The route changed while this was fetching: these trains are for
-            # the old one, and the change's own refresh is already on its way.
-            if route_codes() != route:
-                return False
-            trains[:] = normalized
-            payload = public_payload(trains)
-        _set_refresh_error(None)
-        socketio.emit("train_update", {"trains": payload, "route": route, **feed_status()})
-        return False
-    except Exception as exc:
-        print(f"[route] RTT refresh error: {exc}", flush=True)
-        _record_refresh_failure(exc)
-        with state_lock:
-            payload = public_payload(trains)
-        socketio.emit("train_update", {"trains": payload, "route": route, **feed_status()})
-        return isinstance(exc, RttRateLimitedError)
 
+    def __init__(self, route):
+        self.route = route_codes(route)
+        self.lock = threading.RLock()
+        # Held while fetching, so the ticker and a new viewer don't both
+        # refresh the same route at once.
+        self.refresh_lock = threading.Lock()
+        self.trains = []
+        self.loaded = False
+        self.error = None
+        # Total length of the current rate-limit wait, from RTT's
+        # Retry-After, so viewers who arrive part-way through can draw how
+        # much of it has passed.
+        self.retry_total = None
+        self.viewers = set()
+        self.idle_since = None
+        self.next_refresh = 0.0
 
-def seed_trains():
-    global trains
-    with state_lock:
-        if not RTT_TOKEN:
-            print("[4/5] RTT_TOKEN is not set. Waiting for live data...", flush=True)
-            trains = []
-            return
+    def set_error(self, message, retry_total=None):
+        with self.lock:
+            self.error = message
+            self.retry_total = retry_total
 
+    def record_failure(self, exc):
+        if isinstance(exc, RttRateLimitedError):
+            self.set_error(RATE_LIMIT_MESSAGE, exc.retry_after)
+        else:
+            self.set_error(REFRESH_ERROR_MESSAGE)
+
+    def feed_status(self):
+        """The error fields sent with every train_update. While RTT has us
+        rate limited, retryAfter is the seconds left (worked out at send
+        time, so a viewer's own clock doesn't matter) and retryTotal the
+        whole wait."""
+        with self.lock:
+            error, total = self.error, self.retry_total
+        status = {"error": error, "retryAfter": None, "retryTotal": None}
+        if total is not None:
+            status["retryAfter"] = round(rate_limit_remaining(), 1)
+            status["retryTotal"] = total
+        return status
+
+    def update_payload(self):
+        with self.lock:
+            payload = public_payload(self.trains)
+        return {"trains": payload, "route": dict(self.route), **self.feed_status()}
+
+    def refresh(self):
+        """Fetch this route's latest departures and push them to its viewers.
+
+        Returns True when RTT has rate limited us, so the ticker waits out
+        the Retry-After instead of the usual interval. Returns None when a
+        refresh of this route was already running.
+        """
+        if not self.refresh_lock.acquire(blocking=False):
+            return None
         try:
-            trains = with_journey_arrivals(fetch_and_normalize_trains())
-        except Exception as exc:
-            print(f"[4/5] RTT API unavailable: {exc}", flush=True)
-            trains = []
-            _record_refresh_failure(exc)
+            rate_limited = False
+            if not RTT_TOKEN:
+                self.set_error(NO_TOKEN_MESSAGE)
+            else:
+                try:
+                    normalized = with_journey_arrivals(
+                        fetch_and_normalize_trains(self.route), self.route
+                    )
+                    with self.lock:
+                        self.trains = normalized
+                        self.loaded = True
+                    self.set_error(None)
+                except Exception as exc:
+                    log.warning("[route %s>%s] RTT refresh error: %s", self.route["from"], self.route["to"], exc)
+                    self.record_failure(exc)
+                    rate_limited = isinstance(exc, RttRateLimitedError)
+            with self.lock:
+                self.next_refresh = time.monotonic() + next_refresh_delay(rate_limited)
+            socketio.emit("train_update", self.update_payload(), to=route_room(self.route))
+            return rate_limited
+        finally:
+            self.refresh_lock.release()
+
+
+boards_lock = threading.RLock()
+boards = {}
+# Which route each connected browser tab is watching, by Socket.IO sid.
+viewer_routes = {}
+
+
+def board_key(route):
+    return (route["from"], route["to"])
+
+
+def get_board(route, create=True):
+    """The board for a route, made if needed. Returns None when it would be
+    a new route past MAX_ACTIVE_ROUTES."""
+    key = board_key(route)
+    with boards_lock:
+        board = boards.get(key)
+        if board is None and create:
+            if len(boards) >= MAX_ACTIVE_ROUTES:
+                _drop_idle_boards(force=True)
+            if len(boards) >= MAX_ACTIVE_ROUTES:
+                return None
+            board = boards[key] = Board(route)
+        return board
+
+
+def _drop_idle_boards(force=False):
+    """Forget routes nobody has watched for a while (or, with force, any
+    route nobody is watching right now) so they stop costing requests."""
+    now = time.monotonic()
+    with boards_lock:
+        for key, board in list(boards.items()):
+            if board.viewers:
+                continue
+            if force or (board.idle_since is not None and now - board.idle_since >= IDLE_ROUTE_SECONDS):
+                del boards[key]
+
+
+def watch_route(sid, route):
+    """Move one browser tab onto a route's board. Returns the board, or None
+    if too many routes are live already (the tab stays where it was)."""
+    board = get_board(route)
+    if board is None:
+        return None
+    with boards_lock:
+        old_key = viewer_routes.get(sid)
+        if old_key and old_key != board_key(route):
+            old = boards.get(old_key)
+            if old is not None:
+                old.viewers.discard(sid)
+                if not old.viewers:
+                    old.idle_since = time.monotonic()
+                leave_room(f"route:{old_key[0]}>{old_key[1]}", sid=sid)
+        viewer_routes[sid] = board_key(route)
+        board.viewers.add(sid)
+        board.idle_since = None
+    join_room(route_room(route), sid=sid)
+    return board
+
+
+def unwatch(sid):
+    with boards_lock:
+        key = viewer_routes.pop(sid, None)
+        board = boards.get(key) if key else None
+        if board is not None:
+            board.viewers.discard(sid)
+            if not board.viewers:
+                board.idle_since = time.monotonic()
 
 
 def next_refresh_delay(rate_limited):
-    """Seconds until tick() should refresh again. After a 429 that's exactly
+    """Seconds until a board should refresh again. After a 429 that's exactly
     when Retry-After runs out (plus a moment), so the board comes back when
     the countdown says it will; otherwise the usual interval, stretched if a
     per-train lookup tripped the limit."""
@@ -1109,17 +1200,70 @@ def next_refresh_delay(rate_limited):
     return REFRESH_SECONDS
 
 
-def tick():
-    """Background loop: refreshes the board from RTT live data."""
-    while True:
-        rate_limited = False
-        if not RTT_TOKEN:
-            print("[tick] RTT_TOKEN is not set. Waiting for live data...", flush=True)
-            socketio.emit("train_update", {"trains": [], "error": "RTT_TOKEN is not configured."})
-        else:
-            rate_limited = refresh_and_broadcast()
+def boards_due(now=None):
+    """Watched boards whose next refresh time has come."""
+    now = time.monotonic() if now is None else now
+    with boards_lock:
+        return [b for b in boards.values() if b.viewers and b.next_refresh <= now]
 
-        socketio.sleep(next_refresh_delay(rate_limited))
+
+def tick():
+    """Background loop: refreshes every route someone is watching, each on
+    its own 30s cycle. Routes nobody is watching aren't fetched at all."""
+    while True:
+        try:
+            for board in boards_due():
+                if board.refresh():
+                    # Rate limited: the rest would fail without touching
+                    # the network anyway, so wait for the next pass.
+                    break
+            _drop_idle_boards()
+        except Exception:
+            log.exception("[tick] refresh pass failed")
+        socketio.sleep(1)
+
+
+# --- Request limits per visitor ----------------------------------------------
+# Simple in-memory sliding windows. They only need to stop one visitor (or a
+# script) from burning through the shared RTT allowance; the app runs as a
+# single process, so memory is the right place for them.
+class RateLimiter:
+    def __init__(self, limit, window_seconds):
+        self.limit = limit
+        self.window = window_seconds
+        self.lock = threading.Lock()
+        self.hits = {}
+
+    def allow(self, key):
+        now = time.monotonic()
+        with self.lock:
+            hits = self.hits.setdefault(key, deque())
+            while hits and now - hits[0] >= self.window:
+                hits.popleft()
+            if len(hits) >= self.limit:
+                return False
+            hits.append(now)
+            # Keep the table from growing without bound.
+            if len(self.hits) > 10000:
+                for k in [k for k, v in self.hits.items() if not v or now - v[-1] >= self.window]:
+                    del self.hits[k]
+            return True
+
+
+calling_points_limiter = RateLimiter(int(os.getenv("CALLING_POINTS_PER_MINUTE", "30")), 60)
+route_change_limiter = RateLimiter(int(os.getenv("ROUTE_CHANGES_PER_MINUTE", "10")), 60)
+
+
+def client_ip():
+    return request.remote_addr or "unknown"
+
+
+@app.after_request
+def security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    return response
 
 
 @app.route("/")
@@ -1127,9 +1271,25 @@ def index():
     return render_template("index.html")
 
 
+@app.route("/healthz")
+def healthz():
+    """For the host's health check: the web process is up and answering."""
+    return jsonify({"status": "ok"})
+
+
 @app.route("/api/stops")
 def api_stops():
     return jsonify({"stops": get_stops()})
+
+
+# RTT's service ids look like "gb-nr:C82320:2026-07-26".
+UNIQUE_IDENTITY_RE = re.compile(r"^[A-Za-z0-9-]+:[A-Za-z0-9]+:\d{4}-\d{2}-\d{2}$")
+
+
+def _route_from_args():
+    """The from/to the page says it's showing, for labelling calling points."""
+    codes = [strip_namespace_prefix(request.args.get(k, "")).strip().upper() for k in ("from", "to")]
+    return [c if re.fullmatch(r"[A-Z0-9]{2,8}", c) else None for c in codes]
 
 
 @app.route("/api/calling-points/<path:unique_identity>")
@@ -1137,17 +1297,21 @@ def api_calling_points(unique_identity):
     """Stop-by-stop calling points for one train, fetched on demand when a
     card is expanded on the board (rather than upfront for every train, to
     avoid a burst of extra RTT requests on every 30s refresh)."""
-    with route_lock:
-        current_short_codes = [current_route["from"]] if current_route.get("from") else None
-        to_short_codes = [current_route["to"]] if current_route.get("to") else None
+    if not UNIQUE_IDENTITY_RE.match(unique_identity):
+        return jsonify({"error": "Unknown train."}), 400
+    if not calling_points_limiter.allow(client_ip()):
+        response = jsonify({"error": "Too many requests", "retryAfter": 10})
+        response.headers["Retry-After"] = "10"
+        return response, 429
+    from_code, to_code = _route_from_args()
     try:
         points = fetch_calling_points(
             unique_identity,
-            current_short_codes=current_short_codes,
-            to_short_codes=to_short_codes,
+            current_short_codes=[from_code] if from_code else None,
+            to_short_codes=[to_code] if to_code else None,
         )
     except RttRateLimitedError as exc:
-        print(f"[calling-points] {unique_identity} failed: {exc}", flush=True)
+        log.warning("[calling-points] %s failed: %s", unique_identity, exc)
         # Rounded up so the page never counts down to zero before RTT will
         # take requests again; the page does the counting from here.
         wait = max(1, math.ceil(rate_limit_remaining() or exc.retry_after))
@@ -1155,111 +1319,129 @@ def api_calling_points(unique_identity):
         response.headers["Retry-After"] = str(wait)
         return response, 429
     except Exception as exc:
-        print(f"[calling-points] {unique_identity} failed: {exc}", flush=True)
+        log.warning("[calling-points] %s failed: %s", unique_identity, exc)
         return jsonify({"error": "Couldn't load calling points for this train."}), 502
     return jsonify({"points": points})
 
 
+def _clean_route(data):
+    """Validated from/to codes and descriptions from a browser, or an error
+    message to show it."""
+    data = data if isinstance(data, dict) else {}
+    from_code = strip_namespace_prefix(str(data.get("from") or "").strip()).upper()
+    to_code = strip_namespace_prefix(str(data.get("to") or "").strip()).upper()
+
+    if not from_code or not to_code:
+        return None, "Both a from and to station are required."
+    if from_code == to_code:
+        return None, "From and to can't be the same station."
+
+    route = {"from": from_code, "to": to_code}
+    # Validate against the known station list when we have one; if the list
+    # is temporarily unavailable, fail open (to anything shaped like a
+    # station code) rather than blocking every route change on it.
+    stops = get_stops()
+    if stops:
+        by_code = {s["shortCode"].upper(): s["description"] for s in stops}
+        if from_code not in by_code or to_code not in by_code:
+            return None, "Unrecognised station - please pick one from the suggestions."
+        route["from_description"] = by_code[from_code]
+        route["to_description"] = by_code[to_code]
+    elif not all(re.fullmatch(r"[A-Z0-9]{2,8}", c) for c in (from_code, to_code)):
+        return None, "Unrecognised station - please pick one from the suggestions."
+    else:
+        route["from_description"] = str(data.get("fromDescription") or "")[:100] or None
+        route["to_description"] = str(data.get("toDescription") or "")[:100] or None
+    return route, None
+
+
+def _show_route(sid, route):
+    """Put a tab on a route and send it that route's departures: straight
+    away if they're already loaded, otherwise once the first fetch lands
+    (the page shows loading cards meanwhile)."""
+    board = watch_route(sid, route)
+    if board is None:
+        return False
+    socketio.emit("route_updated", route, to=sid)
+    with board.lock:
+        loaded = board.loaded or board.error is not None
+    if loaded:
+        socketio.emit("train_update", board.update_payload(), to=sid)
+    else:
+        socketio.start_background_task(board.refresh)
+    return True
+
+
+BUSY_MESSAGE = "Too many routes are being tracked right now - please try again in a few minutes."
+
+
 @socketio.on("connect")
-def on_connect():
-    with state_lock:
-        payload = public_payload(trains)
-        route = route_codes()
-    status = feed_status()
-    # Send the current state to the client that just connected only - a bare
-    # socketio.emit broadcasts, which made every open board re-render (and
-    # collapse/reload any open calling points) whenever anyone connected.
-    socketio.emit("train_update", {"trains": payload, "route": route, **status}, room=request.sid)
-    socketio.emit("route_updated", get_current_route(), room=request.sid)
+def on_connect(auth=None):
+    """A tab connects with the route it last showed (remembered in the
+    browser), or gets the default route."""
+    route = None
+    if isinstance(auth, dict) and auth.get("route"):
+        route, _ = _clean_route(auth["route"])
+    if route is None or not _show_route(request.sid, route):
+        fallback, _ = _clean_route(default_route())
+        fallback = fallback or default_route()
+        if not _show_route(request.sid, fallback):
+            socketio.emit("route_error", {"message": BUSY_MESSAGE}, to=request.sid)
+
+
+@socketio.on("disconnect")
+def on_disconnect(*_args):
+    unwatch(request.sid)
 
 
 @socketio.on("set_route")
 def on_set_route(data):
-    """A client is asking to point the (shared) board at a different from/to route."""
-    data = data or {}
-    from_code = strip_namespace_prefix(str(data.get("from") or "").strip()).upper()
-    to_code = strip_namespace_prefix(str(data.get("to") or "").strip()).upper()
-    from_description = data.get("fromDescription")
-    to_description = data.get("toDescription")
-
-    if not from_code or not to_code:
+    """This tab wants a different from/to route. Only this tab changes:
+    everyone else keeps their own route."""
+    if not route_change_limiter.allow(request.sid):
         socketio.emit(
             "route_error",
-            {"message": "Both a from and to station are required."},
-            room=request.sid,
+            {"message": "Too many route changes - wait a moment and try again."},
+            to=request.sid,
         )
         return
-
-    if from_code == to_code:
-        socketio.emit(
-            "route_error",
-            {"message": "From and to can't be the same station."},
-            room=request.sid,
-        )
+    route, error = _clean_route(data)
+    if error:
+        socketio.emit("route_error", {"message": error}, to=request.sid)
         return
-
-    # Validate against the known station list when we have one; if the list
-    # is temporarily unavailable, fail open rather than blocking every route
-    # change on it.
-    stops = get_stops()
-    if stops:
-        valid_codes = {s["shortCode"].upper() for s in stops}
-        by_code = {s["shortCode"].upper(): s["description"] for s in stops}
-        if from_code not in valid_codes or to_code not in valid_codes:
-            socketio.emit(
-                "route_error",
-                {"message": "Unrecognised station - please pick one from the suggestions."},
-                room=request.sid,
-            )
-            return
-        from_description = from_description or by_code.get(from_code)
-        to_description = to_description or by_code.get(to_code)
-
-    with state_lock:
-        if route_codes() != {"from": from_code, "to": to_code}:
-            # The old route's trains no longer apply. If the new route's
-            # fetch fails, the board should say so, not keep showing them.
-            trains.clear()
-        set_current_route(from_code, to_code, from_description, to_description)
-    socketio.emit("route_updated", get_current_route())
-    refresh_and_broadcast()
+    if not _show_route(request.sid, route):
+        socketio.emit("route_error", {"message": BUSY_MESSAGE}, to=request.sid)
 
 
+background_lock = threading.Lock()
 background_started = False
 
 
 def start_background_thread():
+    """Start the refresh loop once per process. Called by wsgi.py (gunicorn)
+    and by `python app.py`; importing app (e.g. in tests) doesn't start it."""
     global background_started
-    if not background_started:
+    with background_lock:
+        if background_started:
+            return
         background_started = True
-        seed_trains()
-        initialize_route_descriptions()
-        print("[4/5] Trains seeded, starting background ticker thread...", flush=True)
-        # Explicit daemon=True so this thread can never block the process
-        # from exiting or interfere with the reloader.
-        t = threading.Thread(target=tick, daemon=True)
-        t.start()
+    check_production_config()
+    socketio.start_background_task(tick)
+    log.info("Background refresh loop started")
 
 
 if __name__ == "__main__":
+    # Local development server. In production run gunicorn on wsgi.py
+    # instead (see the README) - Werkzeug's server isn't built for that.
     start_background_thread()
-    print("[5/5] Starting web server on http://127.0.0.1:5000 ...", flush=True)
-    try:
-        # use_reloader=False: the auto-reloader re-executes this whole file
-        # in a subprocess, which is unnecessary here and can cause issues
-        # on some Windows terminal setups.
-        socketio.run(
-            app,
-            host="127.0.0.1",
-            port=5000,
-            debug=True,
-            use_reloader=False,
-            allow_unsafe_werkzeug=True,
-        )
-    except Exception:
-        import traceback
-        traceback.print_exc()
-        input("\nServer crashed - press Enter to close this window...")
-else:
-    # In case this is imported under a WSGI runner
-    start_background_thread()
+    host = os.getenv("HOST", "127.0.0.1")
+    port = int(os.getenv("PORT", "5000"))
+    log.info("Starting development server on http://%s:%s", host, port)
+    socketio.run(
+        app,
+        host=host,
+        port=port,
+        debug=_env_flag("FLASK_DEBUG"),
+        use_reloader=False,
+        allow_unsafe_werkzeug=True,
+    )

@@ -137,11 +137,13 @@ class RttMappingTests(unittest.TestCase):
         now = datetime(2026, 7, 12, 20, 0, 0)
         route = {"from": "SHF", "to": "BNY"}
 
-        with patch.object(app, "get_current_route", return_value=route), \
-                patch.object(app, "RTT_TIME_FROM", None), \
+        with patch.object(app, "RTT_TIME_FROM", None), \
                 patch.object(app, "RTT_LOOKBACK_MINUTES", 30), \
                 patch.object(app, "RTT_TIME_WINDOW", 180):
-            params = build_rtt_params(now=now)
+            params = build_rtt_params(now=now, route=route)
+
+        self.assertEqual(params["code"], "SHF")
+        self.assertEqual(params["filterTo"], "BNY")
 
         self.assertEqual(params["timeFrom"], "2026-07-12T19:30:00")
         self.assertEqual(params["timeWindow"], "210")
@@ -332,10 +334,9 @@ class LookbackTests(unittest.TestCase):
 
     def test_explicit_time_from_overrides_lookback(self):
         route = {"from": "SHF", "to": "BNY"}
-        with patch.object(app, "get_current_route", return_value=route), \
-                patch.object(app, "RTT_TIME_FROM", "2026-12-11T06:00:00"), \
+        with patch.object(app, "RTT_TIME_FROM", "2026-12-11T06:00:00"), \
                 patch.object(app, "RTT_TIME_WINDOW", 360):
-            params = build_rtt_params(now=datetime(2026, 12, 11, 21, 46, 0))
+            params = build_rtt_params(now=datetime(2026, 12, 11, 21, 46, 0), route=route)
 
         self.assertEqual(params["timeFrom"], "2026-12-11T06:00:00")
         self.assertEqual(params["timeWindow"], "360")

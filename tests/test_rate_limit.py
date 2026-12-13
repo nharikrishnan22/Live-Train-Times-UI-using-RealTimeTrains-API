@@ -22,7 +22,6 @@ class RateLimitTests(unittest.TestCase):
     def setUp(self):
         app._rate_limited_until = 0.0
         app._rate_limit_total = 0
-        app._set_refresh_error(None)
 
     tearDown = setUp
 
@@ -54,11 +53,14 @@ class RateLimitTests(unittest.TestCase):
         self.assertGreater(app.rate_limit_remaining(), 40)
 
     def test_refresh_reports_countdown_to_clients(self):
+        board = app.Board({"from": "YRK", "to": "LDS"})
         with patch("urllib.request.urlopen", side_effect=http_429("42")), \
+             patch.object(app, "RTT_TOKEN", "token"), \
              patch.object(app, "get_access_token", return_value="token"), \
              patch.object(app.socketio, "emit") as emit:
-            self.assertTrue(app.refresh_and_broadcast())
+            self.assertTrue(board.refresh())
         event, payload = emit.call_args.args
+        self.assertEqual(emit.call_args.kwargs["to"], "route:YRK>LDS")
         self.assertEqual(event, "train_update")
         self.assertEqual(payload["error"], app.RATE_LIMIT_MESSAGE)
         self.assertEqual(payload["retryTotal"], 42)
@@ -80,6 +82,19 @@ class RateLimitTests(unittest.TestCase):
         # Rounded up, so the page never reaches zero before RTT is ready.
         self.assertEqual(response.headers["Retry-After"], "3")
         self.assertEqual(response.get_json(), {"error": "Too many requests", "retryAfter": 3})
+
+    def test_calling_points_rejects_malformed_ids(self):
+        # Never pasted into the RTT URL, so it can't add its own parameters.
+        response = app.app.test_client().get("/api/calling-points/gb-nr:A1:2026-12-13&x=1")
+        self.assertEqual(response.status_code, 400)
+
+    def test_one_visitor_cant_flood_calling_points(self):
+        limiter = app.RateLimiter(2, 60)
+        with patch.object(app, "calling_points_limiter", limiter), \
+             patch.object(app, "fetch_calling_points", return_value=[]):
+            client = app.app.test_client()
+            codes = [client.get("/api/calling-points/gb-nr:A1:2026-12-13").status_code for _ in range(3)]
+        self.assertEqual(codes, [200, 200, 429])
 
 
 if __name__ == "__main__":

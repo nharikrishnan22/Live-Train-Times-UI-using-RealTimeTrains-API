@@ -1,0 +1,23 @@
+# Render Blueprint: in the Render dashboard choose New > Blueprint and pick
+# this repository. You'll be asked for RTT_TOKEN; SECRET_KEY is generated.
+services:
+  - type: web
+    name: train-tracker
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    # One worker (see wsgi.py); threads handle many browsers at once.
+    startCommand: gunicorn --worker-class gthread --workers 1 --threads 100 --bind 0.0.0.0:$PORT wsgi:app
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.5"
+      - key: APP_ENV
+        value: production
+      # Render sits in front with HTTPS, so trust its forwarded headers.
+      - key: TRUST_PROXY
+        value: "true"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: RTT_TOKEN
+        sync: false

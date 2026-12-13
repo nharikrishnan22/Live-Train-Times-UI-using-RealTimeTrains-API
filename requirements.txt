@@ -2,3 +2,8 @@ Flask==3.0.3
 Flask-SocketIO==5.3.6
 python-socketio==5.11.2
 python-dotenv==1.2.2
+# WebSocket support for Flask-SocketIO's threading mode (otherwise
+# browsers fall back to slower long-polling).
+simple-websocket==1.1.0
+# Production server (Linux/macOS only - on Windows run `python app.py`).
+gunicorn==27.0.1; sys_platform != "win32"

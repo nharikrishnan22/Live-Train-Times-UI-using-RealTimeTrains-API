@@ -62,7 +62,7 @@ window.TrainTracker = {
   // The currently-confirmed route, keyed by station description since that's
   // what calling points are labelled with. Used to trim the calling-points
   // panel down to the user's actual journey (see renderCallingPointsList).
-  currentRoute: { fromDescription: null, toDescription: null },
+  currentRoute: { from: null, to: null, fromDescription: null, toDescription: null },
   listeners: [],
   onUpdate(fn) {
     this.listeners.push(fn);
@@ -324,8 +324,11 @@ const expandedGroups = new Set();
 // share one fetch rather than each firing their own.
 const callingPointsInFlight = new Map();
 
+// Per route too: the server marks where the journey starts and ends from
+// the route's from/to stations, so another route's copy would be wrong.
 function callingPointsCacheKey(uniqueIdentity) {
-  return uniqueIdentity;
+  const route = window.TrainTracker.currentRoute || {};
+  return `${uniqueIdentity}|${route.from || ""}>${route.to || ""}`;
 }
 
 // Returns cached points if they're still fresh - or, with allowStale, any
@@ -866,7 +869,9 @@ async function loadCallingPoints(uniqueIdentity) {
   if (callingPointsInFlight.has(cacheKey)) return callingPointsInFlight.get(cacheKey);
 
   const request = (async () => {
-    const res = await fetch(`/api/calling-points/${encodeURIComponent(uniqueIdentity)}`);
+    const route = window.TrainTracker.currentRoute || {};
+    const query = new URLSearchParams({ from: route.from || "", to: route.to || "" });
+    const res = await fetch(`/api/calling-points/${encodeURIComponent(uniqueIdentity)}?${query}`);
     const data = await res.json();
     if (!res.ok) {
       const err = new Error((data && data.error) || "Couldn't load calling points.");
@@ -1034,7 +1039,29 @@ boardRows.addEventListener("click", (e) => {
 });
 
 // --- Socket.IO live connection ---
-const socket = io();
+// Each tab follows its own route. The last route shown is remembered in
+// this browser and sent when connecting (and reconnecting), so a reload or
+// a server restart comes back to it rather than the default route.
+const ROUTE_STORAGE_KEY = "train-tracker-route";
+
+function savedRoute() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(ROUTE_STORAGE_KEY) || "null");
+    return parsed && parsed.from && parsed.to ? parsed : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+function saveRoute(route) {
+  try {
+    localStorage.setItem(ROUTE_STORAGE_KEY, JSON.stringify({ from: route.from, to: route.to }));
+  } catch (err) {
+    console.warn("Couldn't save the route:", err);
+  }
+}
+
+const socket = io({ auth: (cb) => cb({ route: savedRoute() }) });
 
 socket.on("connect", () => {
   console.log("Connected to live train feed");
@@ -1792,7 +1819,7 @@ if (filterWrap && operatorFilterBtn && operatorMenu) {
     applyOperatorFilterChange();
   });
 
-  // Each route has its own filter; the route can change from any client.
+  // Each route has its own filter.
   socket.on("route_updated", (route) => {
     const key = `${(route && route.from) || ""}>${(route && route.to) || ""}`;
     if (key === operatorRouteKey) return;
@@ -1942,26 +1969,30 @@ routeForm.addEventListener("submit", (e) => {
 });
 
 socket.on("route_updated", (route) => {
-  // Someone (this tab or another) switched the shared board to a new route:
-  // show the skeleton until its departures arrive. Not on first connect,
-  // when the departures already on screen are this route's.
+  // The server has put this tab on a route (on connecting, or after a
+  // route change): show the skeleton until its departures arrive, unless
+  // the departures already on screen are this route's (e.g. a reconnect).
   const tracker = window.TrainTracker;
   const routeCodes = { from: route.from, to: route.to };
-  if (tracker.dataRoute && !sameRoute(tracker.dataRoute, routeCodes)) {
+  if (!tracker.dataRoute || !sameRoute(tracker.dataRoute, routeCodes)) {
     tracker.pendingRoute = routeCodes;
     refreshViews();
   }
+  saveRoute(routeCodes);
 
   const fromDesc = route.from_description || route.from;
   const toDesc = route.to_description || route.to;
   routeSubtitle.textContent = `${fromDesc} → ${toDesc}`;
-  window.TrainTracker.currentRoute = { fromDescription: fromDesc, toDescription: toDesc };
+  window.TrainTracker.currentRoute = {
+    from: route.from,
+    to: route.to,
+    fromDescription: fromDesc,
+    toDescription: toDesc,
+  };
 
-  // Keep the form reflecting whatever route is actually live, including on
-  // first connect and when another client changes it - but don't stomp on
-  // a field the user is actively typing a new search into, or a route
-  // update mid-search (e.g. from a periodic refresh) wipes out what they
-  // were about to select.
+  // Keep the form showing the route on the board - but don't stomp on a
+  // field the user is typing a new search into, or what they were about to
+  // select would be wiped out.
   if (document.activeElement !== fromField.input) {
     if (route.from_description) fromField.input.value = route.from_description;
     if (route.from) fromField.codeInput.value = route.from;

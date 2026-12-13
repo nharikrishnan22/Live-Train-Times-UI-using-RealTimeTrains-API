@@ -42,6 +42,63 @@ python app.py
 Then open **http://localhost:5000** in **Chrome or Edge 116+** (the
 Document Picture-in-Picture API is currently Chromium-only).
 
+`python app.py` runs Flask's development server, which is fine on your own
+computer but not on the internet. To host it, see [Deploying](#deploying).
+
+## Deploying
+
+The app is set up to run on [Render](https://render.com) under
+[gunicorn](https://gunicorn.org) (`render.yaml`, `wsgi.py`).
+
+1. Push the repository to GitHub.
+2. In the Render dashboard choose **New > Blueprint** and pick the
+   repository. Render reads `render.yaml` and creates the web service.
+3. When asked, paste your `RTT_TOKEN`. `SECRET_KEY` is generated for you.
+4. Once the deploy finishes, open the `onrender.com` address it gives you.
+
+Render serves the site over HTTPS and checks `/healthz` to know it's up. On
+the free plan the service sleeps after 15 minutes without visitors, so the
+first visit after that takes a few seconds to load.
+
+How it runs:
+
+- Gunicorn starts **one worker with many threads**. Keep it to one worker:
+  each route's departures and RTT's rate-limit wait are kept in memory, and
+  Socket.IO needs a browser's requests to reach the same process.
+- Each visitor picks their own route (remembered in their browser). Everyone
+  on the same route shares one board, so ten people watching Norwich to
+  London cost the same RTT requests as one. Routes nobody has open aren't
+  fetched.
+- To protect the shared RTT allowance there's a cap on how many different
+  routes can be live at once (`MAX_ACTIVE_ROUTES`, default 10), and limits on
+  how often one visitor can change route or open calling points.
+- With `APP_ENV=production` the app refuses to start without a real
+  `SECRET_KEY`.
+
+To try the production server locally (Linux, macOS or WSL; gunicorn doesn't
+run on Windows):
+
+```bash
+gunicorn --worker-class gthread --workers 1 --threads 100 --bind 127.0.0.1:8000 wsgi:app
+```
+
+### Production settings
+
+Set these as environment variables on the host (Render's blueprint sets the
+first four):
+
+| Variable | What it does |
+|---|---|
+| `RTT_TOKEN` | Your RTT API token (required) |
+| `APP_ENV` | `production` turns on the start-up checks |
+| `SECRET_KEY` | Long random value; required in production |
+| `TRUST_PROXY` | `true` when behind an HTTPS proxy such as Render's, so the visitor's real address is used for the limits |
+| `MAX_ACTIVE_ROUTES` | How many routes can be live at once (default 10) |
+| `CALLING_POINTS_PER_MINUTE` | Calling-points lookups per visitor per minute (default 30) |
+| `ROUTE_CHANGES_PER_MINUTE` | Route changes per tab per minute (default 10) |
+| `CORS_ALLOWED_ORIGINS` | Other sites allowed to connect to the live feed (default: none) |
+| `LOG_LEVEL` | `INFO` by default |
+
 ## Using the mini player
 
 1. Click **"⧉ Mini Player"** in the top bar.
@@ -59,6 +116,8 @@ instead, and the full board still works normally on the page.
 ```
 train-tracker/
 ├── app.py                # Flask + Socket.IO backend, RTT API integration
+├── wsgi.py               # Production entry point for gunicorn
+├── render.yaml           # Render deployment blueprint
 ├── .env.example          # Settings template (copy to .env)
 ├── requirements.txt
 ├── templates/
