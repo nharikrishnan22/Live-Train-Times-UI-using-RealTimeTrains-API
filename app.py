@@ -975,6 +975,14 @@ def feed_status():
     return status
 
 
+def route_codes(route=None):
+    """The from/to codes a board of trains belongs to, sent with every
+    train_update so the page can tell a new route's departures from a slower
+    refresh of the old one that lands after the switch."""
+    route = route or get_current_route()
+    return {"from": route.get("from"), "to": route.get("to")}
+
+
 def refresh_and_broadcast():
     """Fetch the latest trains for the current route and push them to every client.
 
@@ -989,20 +997,25 @@ def refresh_and_broadcast():
     Returns True when RTT has rate limited us, so tick() knows to wait out
     the Retry-After instead of its usual interval.
     """
+    route = route_codes()
     try:
         normalized = with_journey_arrivals(fetch_and_normalize_trains())
         with state_lock:
+            # The route changed while this was fetching: these trains are for
+            # the old one, and the change's own refresh is already on its way.
+            if route_codes() != route:
+                return False
             trains[:] = normalized
             payload = public_payload(trains)
         _set_refresh_error(None)
-        socketio.emit("train_update", {"trains": payload, **feed_status()})
+        socketio.emit("train_update", {"trains": payload, "route": route, **feed_status()})
         return False
     except Exception as exc:
         print(f"[route] RTT refresh error: {exc}", flush=True)
         _record_refresh_failure(exc)
         with state_lock:
             payload = public_payload(trains)
-        socketio.emit("train_update", {"trains": payload, **feed_status()})
+        socketio.emit("train_update", {"trains": payload, "route": route, **feed_status()})
         return isinstance(exc, RttRateLimitedError)
 
 
@@ -1090,11 +1103,12 @@ def api_calling_points(unique_identity):
 def on_connect():
     with state_lock:
         payload = public_payload(trains)
+        route = route_codes()
     status = feed_status()
     # Send the current state to the client that just connected only - a bare
     # socketio.emit broadcasts, which made every open board re-render (and
     # collapse/reload any open calling points) whenever anyone connected.
-    socketio.emit("train_update", {"trains": payload, **status}, room=request.sid)
+    socketio.emit("train_update", {"trains": payload, "route": route, **status}, room=request.sid)
     socketio.emit("route_updated", get_current_route(), room=request.sid)
 
 
@@ -1140,7 +1154,12 @@ def on_set_route(data):
         from_description = from_description or by_code.get(from_code)
         to_description = to_description or by_code.get(to_code)
 
-    set_current_route(from_code, to_code, from_description, to_description)
+    with state_lock:
+        if route_codes() != {"from": from_code, "to": to_code}:
+            # The old route's trains no longer apply. If the new route's
+            # fetch fails, the board should say so, not keep showing them.
+            trains.clear()
+        set_current_route(from_code, to_code, from_description, to_description)
     socketio.emit("route_updated", get_current_route())
     refresh_and_broadcast()
 

@@ -548,6 +548,83 @@ body {
   .feed-error-drain { display: none; }
 }
 
+/* ---- Skeleton cards while a new route's departures load ---- */
+.skeleton-card {
+  align-items: center;
+}
+
+.skeleton-card:hover {
+  transform: none;
+  box-shadow: 0 1px 2px rgba(22, 0, 120, 0.04);
+}
+
+.skeleton {
+  display: block;
+  border-radius: 6px;
+  background: linear-gradient(90deg, var(--border) 0, #f7f6fc 40%, var(--border) 80%);
+  background-size: 600px 100%;
+  animation: skeleton-shimmer 1.2s linear infinite;
+}
+
+.skeleton-icon {
+  flex-shrink: 0;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+}
+
+.skeleton-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.skeleton-time {
+  width: 64px;
+  height: 18px;
+}
+
+.skeleton-dest {
+  height: 13px;
+}
+
+.skeleton-plat {
+  width: 84px;
+  height: 11px;
+}
+
+.skeleton-pill {
+  flex-shrink: 0;
+  width: 72px;
+  height: 28px;
+  border-radius: 999px;
+}
+
+.pip-body .skeleton-icon {
+  width: 30px;
+  height: 30px;
+}
+
+.pip-body .skeleton-main {
+  gap: 6px;
+}
+
+.pip-body .skeleton-pill {
+  width: 60px;
+  height: 22px;
+}
+
+@keyframes skeleton-shimmer {
+  from { background-position: -300px 0; }
+  to { background-position: 300px 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton { animation: none; }
+}
+
 .visually-hidden {
   position: absolute;
   width: 1px;

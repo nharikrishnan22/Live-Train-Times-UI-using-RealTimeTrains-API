@@ -54,6 +54,11 @@ function renderOperatorBadge(container, train) {
 window.TrainTracker = {
   trains: [],
   lastError: null,
+  // Set (to {from, to} codes) from the moment a new route is picked until
+  // its departures arrive; the board shows skeleton cards meanwhile.
+  pendingRoute: null,
+  // The route the departures on screen belong to.
+  dataRoute: null,
   // The currently-confirmed route, keyed by station description since that's
   // what calling points are labelled with. Used to trim the calling-points
   // panel down to the user's actual journey (see renderCallingPointsList).
@@ -95,8 +100,52 @@ function applyWatchState(btn, isWatched) {
 }
 
 // Renders the departure cards into any container element (main page or PiP window)
+const SKELETON_DEST_WIDTHS = ["62%", "78%", "48%"];
+
+// Grey placeholder cards, shaped like real ones, shown while a new route's
+// departures load - so the old route's trains never sit under its name.
+function renderSkeletonCards(container) {
+  const status = document.createElement("p");
+  status.className = "visually-hidden";
+  status.setAttribute("role", "status");
+  status.textContent = "Loading departures…";
+  container.appendChild(status);
+
+  SKELETON_DEST_WIDTHS.forEach((width) => {
+    const card = document.createElement("div");
+    card.className = "card skeleton-card";
+    card.setAttribute("aria-hidden", "true");
+    card.innerHTML = `
+      <span class="skeleton skeleton-icon"></span>
+      <span class="skeleton-main">
+        <span class="skeleton skeleton-time"></span>
+        <span class="skeleton skeleton-dest"></span>
+        <span class="skeleton skeleton-plat"></span>
+      </span>
+      <span class="skeleton skeleton-pill"></span>
+    `;
+    card.querySelector(".skeleton-dest").style.width = width;
+    container.appendChild(card);
+  });
+}
+
+function sameRoute(a, b) {
+  return Boolean(a && b) && a.from === b.from && a.to === b.to;
+}
+
+function refreshViews() {
+  renderBoard();
+  if (window.__pipRender) window.__pipRender();
+}
+
 function renderTrains(trains, container, isPip = false, errorMessage = null) {
   container.innerHTML = "";
+  container.setAttribute("aria-busy", window.TrainTracker.pendingRoute ? "true" : "false");
+
+  if (window.TrainTracker.pendingRoute) {
+    renderSkeletonCards(container);
+    return;
+  }
 
   if (!trains || trains.length === 0) {
     const empty = document.createElement("p");
@@ -984,6 +1033,14 @@ socket.on("connect", () => {
 });
 
 socket.on("train_update", (data) => {
+  const tracker = window.TrainTracker;
+  if (data.route) tracker.dataRoute = data.route;
+  if (tracker.pendingRoute) {
+    // A slower refresh of the old route can land after the switch: keep
+    // the skeleton up until the new route's own departures arrive.
+    if (data.route && !sameRoute(data.route, tracker.pendingRoute)) return;
+    tracker.pendingRoute = null;
+  }
   window.TrainTracker.lastError = data.error || null;
   updateFeedErrorBanner(window.TrainTracker.lastError, data.retryAfter ?? null, data.retryTotal ?? null);
   window.TrainTracker.setTrains(data.trains);
@@ -1872,9 +1929,21 @@ routeForm.addEventListener("submit", (e) => {
     fromDescription: fromField.input.value,
     toDescription: toField.input.value,
   });
+  window.TrainTracker.pendingRoute = { from: fromCode, to: toCode };
+  refreshViews();
 });
 
 socket.on("route_updated", (route) => {
+  // Someone (this tab or another) switched the shared board to a new route:
+  // show the skeleton until its departures arrive. Not on first connect,
+  // when the departures already on screen are this route's.
+  const tracker = window.TrainTracker;
+  const routeCodes = { from: route.from, to: route.to };
+  if (tracker.dataRoute && !sameRoute(tracker.dataRoute, routeCodes)) {
+    tracker.pendingRoute = routeCodes;
+    refreshViews();
+  }
+
   const fromDesc = route.from_description || route.from;
   const toDesc = route.to_description || route.to;
   routeSubtitle.textContent = `${fromDesc} → ${toDesc}`;
@@ -1896,6 +1965,8 @@ socket.on("route_updated", (route) => {
 });
 
 socket.on("route_error", (err) => {
+  window.TrainTracker.pendingRoute = null;
+  refreshViews();
   routeError.textContent = (err && err.message) || "Couldn't update the route.";
   routeError.classList.remove("hidden");
 });
