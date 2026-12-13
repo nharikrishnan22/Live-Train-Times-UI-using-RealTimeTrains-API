@@ -152,6 +152,9 @@ function renderTrains(trains, container, isPip = false, errorMessage = null) {
     // "Platform 4 · At platform", in the same style as the platform number.
     if (t.atPlatform) {
       platEl.append(" · At platform");
+    } else if (t.heldAt) {
+      // Standing at an earlier stop past the time it was due to leave there.
+      platEl.append(` · Held at ${t.heldAt}`);
     }
     renderOperatorBadge(card.querySelector(".card-operator"), t);
 
@@ -1076,14 +1079,14 @@ function sendAtPlatformNotification(train, prev) {
   showNotification(`At platform — ${train.time} to ${train.destination}`, body, `train-${trainKey(train)}`);
 }
 
-// The watched train is still at the platform after it should have left.
+// The watched train is still at the platform after it should have left, or
+// held at an earlier stop long enough that it can't leave on time.
 function sendHeldNotification(train) {
   const where = train.platform && train.platform !== "—" ? `platform ${train.platform}` : "the platform";
-  showNotification(
-    `Delayed — ${train.time} to ${train.destination}`,
-    `Still at ${where} after its ${train.time} departure time`,
-    `train-${trainKey(train)}`
-  );
+  const body = train.atPlatform
+    ? `Still at ${where} after its ${train.time} departure time`
+    : `Held at ${train.heldAt}, so it can't leave at its expected time`;
+  showNotification(`Delayed — ${train.time} to ${train.destination}`, body, `train-${trainKey(train)}`);
 }
 
 // A later train now arrives before the watched one.
@@ -1096,10 +1099,16 @@ function sendFasterTrainNotification(watched, faster) {
   );
 }
 
-// Held at the platform past its departure time with no new time from RTT:
-// the server shows these as plain "Delayed" (no clock time).
+// Standing somewhere - at the boarding platform, or at an earlier stop
+// ("heldAt") - as RTT reports it.
+function isStanding(t) {
+  return Boolean(t.atPlatform) || Boolean(t.heldAt);
+}
+
+// Held past its departure time with no new time from RTT: the server shows
+// these as plain "Delayed" (no clock time).
 function isHeldAtPlatform(t) {
-  return Boolean(t.atPlatform) && t.status === "Delayed" && inferDelayMinutes(t) == null;
+  return isStanding(t) && t.status === "Delayed" && inferDelayMinutes(t) == null;
 }
 
 // The arrival clock time ("22:07") the board sorts by, for alerts.
@@ -1161,7 +1170,9 @@ function checkWatchedTrains(trainList) {
     // the train leaves the platform.
     const held = isHeldAtPlatform(t);
     const arrivedAtPlatform = Boolean(t.atPlatform) && !prev.atPlatform;
-    const heldNotified = Boolean(t.atPlatform) && (prev.heldNotified || held);
+    // Kept while it moves from held up the line to standing at the platform,
+    // so pulling in late doesn't alert as a second hold.
+    const heldNotified = isStanding(t) && (prev.heldNotified || held);
     const shouldNotifyHeld = watched && held && !prev.heldNotified && !arrivedAtPlatform;
     const shouldNotifyAtPlatform = watched && arrivedAtPlatform && t.status !== "Cancelled";
 
@@ -1183,7 +1194,7 @@ function checkWatchedTrains(trainList) {
       significantTimeChange = delayDiff >= 3;
     }
     // While held, only a meaningfully later time is news.
-    if (prev.heldNotified && t.atPlatform && currentDelay < prevDelay) {
+    if (prev.heldNotified && isStanding(t) && currentDelay < prevDelay) {
       significantTimeChange = false;
     }
 

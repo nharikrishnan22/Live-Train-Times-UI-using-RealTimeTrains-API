@@ -189,6 +189,59 @@ class AddJourneyArrivalsTests(unittest.TestCase):
         order = sorted([held, next_train], key=lambda t: t["arrivalSort"])
         self.assertEqual([t["time"] for t in order], ["21:12", "20:42"])
 
+    def _held_up_the_line(self, hour, minute, delay=84, reached_loughborough=False):
+        # Real RTT data: the 22:32 St Pancras -> Derby standing at Leicester
+        # from 01:09, still forecast to leave there at 01:09 and to call at
+        # Long Eaton (boarding) at 01:59 and Derby at 02:08.
+        leicester = point("Leicester", "23:43", live="01:09", arrival="23:42", arrival_live="01:09")
+        leicester.update(atPlatform=True, hasArrived=True)
+        loughborough = point("Loughborough", "23:53", live="01:19", arrival="23:52", arrival_live="01:18")
+        if reached_loughborough:
+            loughborough.update(hasArrived=True)
+        points = [
+            point("St Pancras International", "22:32", live="23:02", status="departed"),
+            point("Market Harborough", "23:29", live="00:56", status="departed"),
+            leicester,
+            loughborough,
+            point("Long Eaton", "00:35", live="01:59", arrival="00:34", arrival_live="01:58", current=True),
+            point("Derby", "00:44", arrival="00:44", arrival_live="02:08", to=True),
+        ]
+        train = board_train("00:35", datetime(2026, 12, 13, 0, 35), delay=delay, status="Delayed",
+                            uid="gb-nr:W70918:2026-12-12")
+        train["expected"] = "Exp 01:59"
+        with patch.object(app, "fetch_calling_points", return_value=points), \
+                patch.object(app, "_board_now", return_value=datetime(2026, 12, 13, hour, minute)):
+            add_journey_arrivals([train], "LGE", "DBY")
+        return train
+
+    def test_held_at_earlier_stop_reads_delayed_and_where(self):
+        # At 01:47 it's still at Leicester, 52 min from Long Eaton, so it
+        # can't leave at 01:59; Leicester -> Derby is 61 min, so 02:48.
+        train = self._held_up_the_line(1, 47)
+        self.assertEqual(train["status"], "Delayed")
+        self.assertEqual(train["expected"], "Delayed")
+        self.assertEqual(train["heldAt"], "Leicester")
+        self.assertEqual(train["arrivalSort"], "2026-12-13T02:48")
+
+    def test_not_held_before_its_expected_departure_there(self):
+        train = self._held_up_the_line(1, 9)
+        self.assertEqual(train["expected"], "Exp 01:59")
+        self.assertIsNone(train["heldAt"])
+        self.assertEqual(train["arrivalSort"], "2026-12-13T02:08")
+
+    def test_rtt_time_still_reachable_is_kept(self):
+        # Exp 02:45 at Long Eaton is still possible leaving Leicester now
+        # (01:47 + 52 = 02:39), so RTT's time stands; arrival still moves.
+        train = self._held_up_the_line(1, 47, delay=130)
+        self.assertEqual(train["expected"], "Exp 01:59")
+        self.assertIsNone(train["heldAt"])
+        self.assertEqual(train["arrivalSort"], "2026-12-13T02:48")
+
+    def test_not_held_once_recorded_further_on(self):
+        train = self._held_up_the_line(1, 47, reached_loughborough=True)
+        self.assertEqual(train["expected"], "Exp 01:59")
+        self.assertIsNone(train["heldAt"])
+
     def test_cancelled_trains_are_not_looked_up(self):
         trains = [board_train(status="Cancelled")]
         with patch.object(app, "fetch_calling_points") as fetch:

@@ -591,6 +591,31 @@ def _clock_time_after(base_dt, hhmm):
     return candidate
 
 
+def _minutes_between(start_hhmm, end_hhmm):
+    """Minutes from one clock time to the next time the clock shows another
+    (so 23:43 -> 00:35 is 52, across midnight)."""
+    def to_minutes(hhmm):
+        hour, minute = (int(part) for part in hhmm.split(":"))
+        return hour * 60 + minute
+    return (to_minutes(end_hhmm) - to_minutes(start_hhmm)) % (24 * 60)
+
+
+def _held_up_the_line(points, boarding_idx):
+    """The stop before boarding_idx where RTT has the train standing, if
+    that's the furthest it has got: {"station", "time" (scheduled departure),
+    "liveTime" (RTT's expected departure)}. Otherwise None."""
+    if boarding_idx is None:
+        return None
+    reached = [i for i, p in enumerate(points)
+               if p.get("status") in ("departed", "arrived") or p.get("atPlatform") or p.get("hasArrived")]
+    if not reached or reached[-1] >= boarding_idx:
+        return None
+    stop = points[reached[-1]]
+    if not stop.get("atPlatform") or not stop.get("time") or stop["time"] == "—":
+        return None
+    return {"station": stop["station"], "time": stop["time"], "liveTime": stop.get("liveTime")}
+
+
 def journey_arrival(unique_identity, from_code, to_code):
     """Arrival details at to_code for one service boarded at from_code:
     {"arrival", "arrivalScheduled", "stopsBetween"}, or None if the service
@@ -619,6 +644,11 @@ def journey_arrival(unique_identity, from_code, to_code):
                 "arrivalScheduled": scheduled,
                 "stopsBetween": dest_idx - boarding_idx - 1 if boarding_idx is not None else None,
             }
+            held = _held_up_the_line(points, boarding_idx)
+            if held:
+                result["heldAt"] = held
+                result["heldRunToBoarding"] = _minutes_between(held["time"], points[boarding_idx]["time"])
+                result["heldRunToArrival"] = _minutes_between(held["time"], scheduled)
 
     with _journey_cache_lock:
         _journey_cache[key] = (now, result)
@@ -639,10 +669,32 @@ def _earliest_arrival_if_left_now(train, arrival_scheduled):
     return now + run_time
 
 
+def apply_held_up_the_line(train, info, departs, arrives):
+    """For a train standing at an earlier stop after RTT expected it to
+    leave: RTT's later times stop moving while it's held, so its board time
+    and arrival can be ones it can no longer make. Like a train held at the
+    boarding station (mark_overdue_at_platform), it then reads "Delayed"
+    with no time, and its arrival is no sooner than now plus its scheduled
+    run from where it's held. Returns the corrected arrival."""
+    held = info["heldAt"]
+    now = _comparable_now(departs, _board_now()).replace(second=0, microsecond=0)
+    expected_there = held.get("liveTime") or held["time"]
+    # Overdue once its expected departure minute there is over (and within
+    # 12 hours, so a time later today isn't read as one long past).
+    if not 1 <= _minutes_between(expected_there, now.strftime("%H:%M")) < 12 * 60:
+        return arrives
+    if now + timedelta(minutes=info["heldRunToBoarding"]) > departs and train["status"] != "Cancelled":
+        train["status"] = "Delayed"
+        train["expected"] = "Delayed"
+        train["heldAt"] = held["station"]
+    return max(arrives, now + timedelta(minutes=info["heldRunToArrival"]))
+
+
 def add_journey_arrivals(train_list, from_code, to_code):
     """Adds arrival, arrivalScheduled, stopsBetween, journeyMinutes and
     arrivalSort (a sortable "YYYY-MM-DDTHH:MM" string) to each train, or
-    None for each if unknown. A failed lookup only blanks that one train."""
+    None for each if unknown, plus heldAt (see apply_held_up_the_line).
+    A failed lookup only blanks that one train."""
     def lookup(train):
         if train.get("status") == "Cancelled" or not train.get("uniqueIdentity"):
             return None
@@ -660,7 +712,7 @@ def add_journey_arrivals(train_list, from_code, to_code):
 
     for train, info in zip(train_list or [], results):
         train.update({"arrival": None, "arrivalScheduled": None, "stopsBetween": None,
-                      "journeyMinutes": None, "arrivalSort": None})
+                      "journeyMinutes": None, "arrivalSort": None, "heldAt": None})
         if not info:
             continue
         departs = train["_scheduled_dt"] + timedelta(minutes=train.get("_delay_minutes") or 0)
@@ -668,6 +720,8 @@ def add_journey_arrivals(train_list, from_code, to_code):
             arrives = _clock_time_after(departs, info["arrival"])
             if train.get("atPlatform"):
                 arrives = max(arrives, _earliest_arrival_if_left_now(train, info["arrivalScheduled"]))
+            elif info.get("heldAt"):
+                arrives = apply_held_up_the_line(train, info, departs, arrives)
         except (ValueError, AttributeError):
             continue
         train.update({
