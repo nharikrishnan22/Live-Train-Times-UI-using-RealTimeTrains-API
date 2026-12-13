@@ -509,6 +509,60 @@ body {
   background: var(--pink-bg);
   border-radius: 10px;
   text-align: center;
+  position: relative;
+  overflow: hidden;
+}
+
+.feed-error-text {
+  position: relative;
+}
+
+/* Rate limited (HTTP 429): countdown text over a tint and a bar that drain
+   away over the Retry-After wait. Duration and delay are set from app.js. */
+.feed-error.rate-limited {
+  padding: 10px 14px 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.feed-error-drain {
+  position: absolute;
+  left: 0;
+  right: 0;
+  transform-origin: left center;
+  animation: feed-error-drain linear forwards;
+}
+
+.feed-error-fill {
+  top: 0;
+  bottom: 0;
+  background: rgba(196, 64, 106, 0.09);
+}
+
+.feed-error-bar {
+  bottom: 0;
+  height: 3px;
+  background: #c4406a;
+}
+
+@keyframes feed-error-drain {
+  from { transform: scaleX(1); }
+  to { transform: scaleX(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .feed-error-drain { display: none; }
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .board-rows {

@@ -1,0 +1,78 @@
+import email.message
+import io
+import unittest
+import urllib.error
+from datetime import datetime, timezone
+from unittest.mock import patch
+
+import app
+
+
+def http_429(retry_after=None):
+    headers = email.message.Message()
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
+    return urllib.error.HTTPError(
+        "https://example.test", 429, "Too Many Requests", headers,
+        io.BytesIO(b'{"error":"Rate limit exceeded"}'),
+    )
+
+
+class RateLimitTests(unittest.TestCase):
+    def setUp(self):
+        app._rate_limited_until = 0.0
+        app._rate_limit_total = 0
+        app._set_refresh_error(None)
+
+    tearDown = setUp
+
+    def test_parse_retry_after_seconds(self):
+        self.assertEqual(app.parse_retry_after("42"), 42)
+        self.assertEqual(app.parse_retry_after(" 0 "), 1)
+
+    def test_parse_retry_after_http_date(self):
+        now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(
+            app.parse_retry_after("Sun, 13 Dec 2026 12:01:30 GMT", now=now), 90
+        )
+
+    def test_parse_retry_after_missing_or_bad_uses_default(self):
+        self.assertEqual(app.parse_retry_after(None), app.DEFAULT_RETRY_AFTER)
+        self.assertEqual(app.parse_retry_after("soon"), app.DEFAULT_RETRY_AFTER)
+
+    def test_429_starts_wait_and_blocks_further_requests(self):
+        with patch("urllib.request.urlopen", side_effect=http_429("42")) as urlopen:
+            with self.assertRaises(app.RttRateLimitedError) as first:
+                app._rtt_request("https://example.test", "token")
+            self.assertEqual(first.exception.retry_after, 42)
+
+            with self.assertRaises(app.RttRateLimitedError) as second:
+                app._rtt_request("https://example.test", "token")
+            # The second call never reaches the network and reports the same wait.
+            self.assertEqual(urlopen.call_count, 1)
+            self.assertEqual(second.exception.retry_after, 42)
+        self.assertGreater(app.rate_limit_remaining(), 40)
+
+    def test_refresh_reports_countdown_to_clients(self):
+        with patch("urllib.request.urlopen", side_effect=http_429("42")), \
+             patch.object(app, "get_access_token", return_value="token"), \
+             patch.object(app.socketio, "emit") as emit:
+            self.assertTrue(app.refresh_and_broadcast())
+        event, payload = emit.call_args.args
+        self.assertEqual(event, "train_update")
+        self.assertEqual(payload["error"], app.RATE_LIMIT_MESSAGE)
+        self.assertEqual(payload["retryTotal"], 42)
+        self.assertGreater(payload["retryAfter"], 40)
+
+    def test_next_refresh_waits_out_retry_after(self):
+        app._start_rate_limit(90)
+        self.assertGreater(app.next_refresh_delay(True), 89)
+        app._rate_limited_until = 0.0
+        self.assertEqual(app.next_refresh_delay(False), app.REFRESH_SECONDS)
+        app._start_rate_limit(5)
+        # A limit tripped by a per-train lookup never shortens the usual interval.
+        self.assertEqual(app.next_refresh_delay(False), app.REFRESH_SECONDS)
+
+
+if __name__ == "__main__":
+    unittest.main()

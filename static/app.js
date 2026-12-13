@@ -183,15 +183,71 @@ function renderBoard() {
   renderTrains(window.TrainTracker.trains, boardRows, false, window.TrainTracker.lastError);
 }
 
-function updateFeedErrorBanner(message) {
+let feedErrorTimer = null;
+
+function retryMessage(secondsLeft) {
+  if (secondsLeft <= 0) return "Too many requests, retrying now…";
+  const unit = secondsLeft === 1 ? "second" : "seconds";
+  return `Too many requests, retrying in ${secondsLeft} ${unit}…`;
+}
+
+// retryAfter / retryTotal come from the server while RTT has us rate limited
+// (HTTP 429): the seconds left and the whole Retry-After wait. Both are
+// relative, so the countdown doesn't depend on this computer's clock.
+function updateFeedErrorBanner(message, retryAfter = null, retryTotal = null) {
   const el = document.getElementById("feed-error");
   if (!el) return;
-  if (message) {
-    el.textContent = message;
-    el.classList.remove("hidden");
-  } else {
+  clearInterval(feedErrorTimer);
+  feedErrorTimer = null;
+
+  if (!message) {
     el.classList.add("hidden");
+    el.replaceChildren();
+    return;
   }
+  el.classList.remove("hidden");
+
+  const text = document.createElement("span");
+  text.className = "feed-error-text";
+  if (retryAfter == null) {
+    el.classList.remove("rate-limited");
+    text.textContent = message;
+    el.replaceChildren(text);
+    return;
+  }
+
+  el.classList.add("rate-limited");
+  const total = Math.max(retryTotal || 0, retryAfter, 0.1);
+  const deadline = Date.now() + retryAfter * 1000;
+  // A tint behind the text and a thin bar underneath both shrink right to
+  // left over the whole wait. The negative delay starts the animation
+  // part-way through, so a page that opens mid-wait shows only what's left.
+  const drains = ["feed-error-fill", "feed-error-bar"].map((cls) => {
+    const layer = document.createElement("span");
+    layer.className = `feed-error-drain ${cls}`;
+    layer.setAttribute("aria-hidden", "true");
+    layer.style.animationDuration = `${total}s`;
+    layer.style.animationDelay = `${-(total - retryAfter)}s`;
+    return layer;
+  });
+  // Screen readers hear the message once; the per-second countdown is
+  // visual only, or it would be read out every second.
+  const spoken = document.createElement("span");
+  spoken.className = "visually-hidden";
+  spoken.textContent = retryMessage(Math.ceil(retryAfter));
+  text.setAttribute("aria-hidden", "true");
+  el.replaceChildren(...drains, text, spoken);
+
+  const update = () => {
+    const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    text.textContent = retryMessage(left);
+    if (left <= 0) {
+      clearInterval(feedErrorTimer);
+      feedErrorTimer = null;
+    }
+  };
+  update();
+  feedErrorTimer = setInterval(update, 250);
 }
 
 // --- Calling points (per-train stop-by-stop detail) ---
@@ -851,7 +907,7 @@ socket.on("connect", () => {
 
 socket.on("train_update", (data) => {
   window.TrainTracker.lastError = data.error || null;
-  updateFeedErrorBanner(window.TrainTracker.lastError);
+  updateFeedErrorBanner(window.TrainTracker.lastError, data.retryAfter ?? null, data.retryTotal ?? null);
   window.TrainTracker.setTrains(data.trains);
 });
 

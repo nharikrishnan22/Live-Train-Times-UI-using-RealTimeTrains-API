@@ -8,10 +8,12 @@ real rail API (e.g. National Rail, Amtrak, GTFS-RT) whenever you're ready.
 import json
 import os
 import threading
+import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from urllib.parse import urlencode
 
@@ -71,6 +73,18 @@ trains = []
 # failed.
 refresh_error_lock = threading.RLock()
 last_refresh_error = None
+# Total length of the current rate-limit wait, from RTT's Retry-After, so
+# clients that connect part-way through can draw how much of it has passed.
+last_retry_total = None
+
+# RTT answers HTTP 429 when we've asked too often, with a Retry-After header
+# saying how long to back off. Until this monotonic deadline passes, every
+# RTT request fails straight away without touching the network, so the
+# per-train journey lookups don't keep hammering the API in the meantime.
+rate_limit_lock = threading.Lock()
+_rate_limited_until = 0.0
+_rate_limit_total = 0
+DEFAULT_RETRY_AFTER = 60
 
 # Cached access token for the location endpoint. Populated lazily by
 # get_access_token() and refreshed whenever the location endpoint reports
@@ -334,8 +348,60 @@ class RttTokenExpiredError(RuntimeError):
     """Raised when RTT responds with HTTP 401, meaning the bearer token is invalid/expired."""
 
 
+class RttRateLimitedError(RuntimeError):
+    """Raised when RTT responds with HTTP 429, or while we're still waiting out
+    an earlier one. retry_after is the whole wait RTT asked for, in seconds."""
+
+    def __init__(self, message, retry_after):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def parse_retry_after(value, now=None):
+    """Seconds to wait from a Retry-After header, which is either a number
+    of seconds or an HTTP date. Falls back to DEFAULT_RETRY_AFTER when the
+    header is missing or unreadable."""
+    if value:
+        value = value.strip()
+        try:
+            return max(1, int(float(value)))
+        except ValueError:
+            pass
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            when = None
+        if when is not None:
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            now = now or datetime.now(timezone.utc)
+            return max(1, int((when - now).total_seconds() + 0.999))
+    return DEFAULT_RETRY_AFTER
+
+
+def rate_limit_remaining():
+    """Seconds left before RTT may be asked again (0 when not rate limited)."""
+    with rate_limit_lock:
+        return max(0.0, _rate_limited_until - time.monotonic())
+
+
+def _start_rate_limit(retry_after):
+    global _rate_limited_until, _rate_limit_total
+    with rate_limit_lock:
+        until = time.monotonic() + retry_after
+        if until > _rate_limited_until:
+            _rate_limited_until = until
+            _rate_limit_total = retry_after
+
+
 def _rtt_request(url, bearer_token, method="GET"):
     """Issue a bearer-authenticated request against the RTT API and return the parsed JSON body."""
+    remaining = rate_limit_remaining()
+    if remaining > 0:
+        raise RttRateLimitedError(
+            f"RTT rate limited - waiting {remaining:.0f}s before retrying",
+            _rate_limit_total or remaining,
+        )
     request = urllib.request.Request(
         url,
         method=method,
@@ -361,6 +427,12 @@ def _rtt_request(url, bearer_token, method="GET"):
         # with a freshly fetched token.
         if exc.code == 401:
             raise RttTokenExpiredError(f"RTT API error {exc.code}: {error_text}") from exc
+        if exc.code == 429:
+            retry_after = parse_retry_after(exc.headers.get("Retry-After"))
+            _start_rate_limit(retry_after)
+            raise RttRateLimitedError(
+                f"RTT API error 429: {error_text} (Retry-After {retry_after}s)", retry_after
+            ) from exc
         raise RuntimeError(f"RTT API error {exc.code}: {error_text}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Unable to reach RTT API: {exc.reason}") from exc
@@ -870,38 +942,71 @@ def fetch_and_normalize_trains():
     return normalized
 
 
+RATE_LIMIT_MESSAGE = "Too many requests"
+REFRESH_ERROR_MESSAGE = "Live departures temporarily unavailable - retrying..."
+REFRESH_SECONDS = 30
+
+
+def _set_refresh_error(message, retry_total=None):
+    global last_refresh_error, last_retry_total
+    with refresh_error_lock:
+        last_refresh_error = message
+        last_retry_total = retry_total
+
+
+def _record_refresh_failure(exc):
+    if isinstance(exc, RttRateLimitedError):
+        _set_refresh_error(RATE_LIMIT_MESSAGE, exc.retry_after)
+    else:
+        _set_refresh_error(REFRESH_ERROR_MESSAGE)
+
+
+def feed_status():
+    """The error fields sent with every train_update. While RTT has us rate
+    limited, retryAfter is the seconds left (worked out at send time, so a
+    client's own clock doesn't matter) and retryTotal the whole wait."""
+    with refresh_error_lock:
+        error, total = last_refresh_error, last_retry_total
+    status = {"error": error, "retryAfter": None, "retryTotal": None}
+    if total is not None:
+        status["retryAfter"] = round(rate_limit_remaining(), 1)
+        status["retryTotal"] = total
+    return status
+
+
 def refresh_and_broadcast():
     """Fetch the latest trains for the current route and push them to every client.
 
     On failure, the existing `trains` cache is left untouched - a transient
     RTT/token error should not wipe a board that already has good data on
-    it. tick() already retries this every 30s, so that doubles as a silent
-    retry. Clients are told about the error via the "error" field so they
-    can show a subtle notice, but they keep rendering whatever `trains`
-    already contains. Only when there's no cached data at all (e.g. a fresh
-    page load during an outage) does the error actually read as "no data".
+    it. tick() retries on its own, so that doubles as a silent retry.
+    Clients are told about the error via the "error" field so they can show
+    a subtle notice, but they keep rendering whatever `trains` already
+    contains. Only when there's no cached data at all (e.g. a fresh page
+    load during an outage) does the error actually read as "no data".
+
+    Returns True when RTT has rate limited us, so tick() knows to wait out
+    the Retry-After instead of its usual interval.
     """
-    global last_refresh_error
     try:
         normalized = with_journey_arrivals(fetch_and_normalize_trains())
         with state_lock:
             trains[:] = normalized
             payload = public_payload(trains)
-        with refresh_error_lock:
-            last_refresh_error = None
-        socketio.emit("train_update", {"trains": payload, "error": None})
+        _set_refresh_error(None)
+        socketio.emit("train_update", {"trains": payload, **feed_status()})
+        return False
     except Exception as exc:
         print(f"[route] RTT refresh error: {exc}", flush=True)
-        message = "Live departures temporarily unavailable - retrying..."
-        with refresh_error_lock:
-            last_refresh_error = message
+        _record_refresh_failure(exc)
         with state_lock:
             payload = public_payload(trains)
-        socketio.emit("train_update", {"trains": payload, "error": message})
+        socketio.emit("train_update", {"trains": payload, **feed_status()})
+        return isinstance(exc, RttRateLimitedError)
 
 
 def seed_trains():
-    global trains, last_refresh_error
+    global trains
     with state_lock:
         if not RTT_TOKEN:
             print("[4/5] RTT_TOKEN is not set. Waiting for live data...", flush=True)
@@ -913,20 +1018,33 @@ def seed_trains():
         except Exception as exc:
             print(f"[4/5] RTT API unavailable: {exc}", flush=True)
             trains = []
-            with refresh_error_lock:
-                last_refresh_error = "Live departures temporarily unavailable - retrying..."
+            _record_refresh_failure(exc)
+
+
+def next_refresh_delay(rate_limited):
+    """Seconds until tick() should refresh again. After a 429 that's exactly
+    when Retry-After runs out (plus a moment), so the board comes back when
+    the countdown says it will; otherwise the usual interval, stretched if a
+    per-train lookup tripped the limit."""
+    remaining = rate_limit_remaining()
+    if rate_limited:
+        return remaining + 0.5
+    if remaining > 0:
+        return max(REFRESH_SECONDS, remaining + 0.5)
+    return REFRESH_SECONDS
 
 
 def tick():
     """Background loop: refreshes the board from RTT live data."""
     while True:
+        rate_limited = False
         if not RTT_TOKEN:
             print("[tick] RTT_TOKEN is not set. Waiting for live data...", flush=True)
             socketio.emit("train_update", {"trains": [], "error": "RTT_TOKEN is not configured."})
         else:
-            refresh_and_broadcast()
+            rate_limited = refresh_and_broadcast()
 
-        socketio.sleep(30)
+        socketio.sleep(next_refresh_delay(rate_limited))
 
 
 @app.route("/")
@@ -953,6 +1071,12 @@ def api_calling_points(unique_identity):
             current_short_codes=current_short_codes,
             to_short_codes=to_short_codes,
         )
+    except RttRateLimitedError as exc:
+        print(f"[calling-points] {unique_identity} failed: {exc}", flush=True)
+        wait = max(1, round(rate_limit_remaining()) or round(exc.retry_after))
+        response = jsonify({"error": f"Too many requests, try again in {wait} seconds."})
+        response.headers["Retry-After"] = str(wait)
+        return response, 429
     except Exception as exc:
         print(f"[calling-points] {unique_identity} failed: {exc}", flush=True)
         return jsonify({"error": "Couldn't load calling points for this train."}), 502
@@ -963,12 +1087,11 @@ def api_calling_points(unique_identity):
 def on_connect():
     with state_lock:
         payload = public_payload(trains)
-    with refresh_error_lock:
-        error = last_refresh_error
+    status = feed_status()
     # Send the current state to the client that just connected only - a bare
     # socketio.emit broadcasts, which made every open board re-render (and
     # collapse/reload any open calling points) whenever anyone connected.
-    socketio.emit("train_update", {"trains": payload, "error": error}, room=request.sid)
+    socketio.emit("train_update", {"trains": payload, **status}, room=request.sid)
     socketio.emit("route_updated", get_current_route(), room=request.sid)
 
 
