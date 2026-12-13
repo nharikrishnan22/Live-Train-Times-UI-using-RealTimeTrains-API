@@ -183,7 +183,7 @@ function renderBoard() {
   renderTrains(window.TrainTracker.trains, boardRows, false, window.TrainTracker.lastError);
 }
 
-let feedErrorTimer = null;
+let feedErrorFrame = null;
 
 function retryMessage(secondsLeft) {
   if (secondsLeft <= 0) return "Too many requests, retrying now…";
@@ -197,8 +197,8 @@ function retryMessage(secondsLeft) {
 function updateFeedErrorBanner(message, retryAfter = null, retryTotal = null) {
   const el = document.getElementById("feed-error");
   if (!el) return;
-  clearInterval(feedErrorTimer);
-  feedErrorTimer = null;
+  cancelAnimationFrame(feedErrorFrame);
+  feedErrorFrame = null;
 
   if (!message) {
     el.classList.add("hidden");
@@ -217,17 +217,14 @@ function updateFeedErrorBanner(message, retryAfter = null, retryTotal = null) {
   }
 
   el.classList.add("rate-limited");
-  const total = Math.max(retryTotal || 0, retryAfter, 0.1);
-  const deadline = Date.now() + retryAfter * 1000;
+  const totalMs = Math.max(retryTotal || 0, retryAfter, 0.1) * 1000;
+  const deadline = performance.now() + retryAfter * 1000;
   // A tint behind the text and a thin bar underneath both shrink right to
-  // left over the whole wait. The negative delay starts the animation
-  // part-way through, so a page that opens mid-wait shows only what's left.
+  // left over the whole wait.
   const drains = ["feed-error-fill", "feed-error-bar"].map((cls) => {
     const layer = document.createElement("span");
     layer.className = `feed-error-drain ${cls}`;
     layer.setAttribute("aria-hidden", "true");
-    layer.style.animationDuration = `${total}s`;
-    layer.style.animationDelay = `${-(total - retryAfter)}s`;
     return layer;
   });
   // Screen readers hear the message once; the per-second countdown is
@@ -238,16 +235,25 @@ function updateFeedErrorBanner(message, retryAfter = null, retryTotal = null) {
   text.setAttribute("aria-hidden", "true");
   el.replaceChildren(...drains, text, spoken);
 
-  const update = () => {
-    const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-    text.textContent = retryMessage(left);
-    if (left <= 0) {
-      clearInterval(feedErrorTimer);
-      feedErrorTimer = null;
+  // Redrawn from the deadline on every frame rather than left to a CSS
+  // animation, so the bar slides continuously and is always in the right
+  // place - after the banner is rebuilt by another update, or when a
+  // background tab comes back - instead of stalling and jumping.
+  let shownSeconds = null;
+  const frame = (now = performance.now()) => {
+    const msLeft = Math.max(0, deadline - now);
+    const scale = `scaleX(${msLeft / totalMs})`;
+    drains.forEach((layer) => {
+      layer.style.transform = scale;
+    });
+    const secondsLeft = Math.ceil(msLeft / 1000);
+    if (secondsLeft !== shownSeconds) {
+      shownSeconds = secondsLeft;
+      text.textContent = retryMessage(secondsLeft);
     }
+    feedErrorFrame = msLeft > 0 ? requestAnimationFrame(frame) : null;
   };
-  update();
-  feedErrorTimer = setInterval(update, 250);
+  frame();
 }
 
 // --- Calling points (per-train stop-by-stop detail) ---

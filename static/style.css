@@ -518,7 +518,7 @@ body {
 }
 
 /* Rate limited (HTTP 429): countdown text over a tint and a bar that drain
-   away over the Retry-After wait. Duration and delay are set from app.js. */
+   away over the Retry-After wait. app.js sets their scale every frame. */
 .feed-error.rate-limited {
   padding: 10px 14px 12px;
   font-variant-numeric: tabular-nums;
@@ -529,7 +529,7 @@ body {
   left: 0;
   right: 0;
   transform-origin: left center;
-  animation: feed-error-drain linear forwards;
+  will-change: transform;
 }
 
 .feed-error-fill {
@@ -542,11 +542,6 @@ body {
   bottom: 0;
   height: 3px;
   background: #c4406a;
-}
-
-@keyframes feed-error-drain {
-  from { transform: scaleX(1); }
-  to { transform: scaleX(0); }
 }
 
 @media (prefers-reduced-motion: reduce) {
