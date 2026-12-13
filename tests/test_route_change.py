@@ -26,6 +26,7 @@ class RouteBoardTests(unittest.TestCase):
         self.patches = [
             patch.object(app, "get_stops", return_value=STOPS),
             patch.object(app, "RTT_TOKEN", "token"),
+            patch.object(app, "start_background_thread"),
             # Run the first fetch for a new route inline, not on a thread.
             patch.object(app.socketio, "start_background_task", side_effect=lambda fn, *a: fn(*a)),
             patch.object(app, "fetch_and_normalize_trains", side_effect=self.fake_fetch),
@@ -48,6 +49,13 @@ class RouteBoardTests(unittest.TestCase):
     def connect(self, route=None):
         auth = {"route": route} if route else None
         return app.socketio.test_client(app.app, auth=auth)
+
+    def test_connecting_starts_the_refresh_loop(self):
+        # However the server was started (wsgi:app or app:app), the first
+        # browser to connect makes sure boards keep refreshing.
+        client = self.connect()
+        app.start_background_thread.assert_called()
+        client.disconnect()
 
     def test_first_visit_has_no_route_and_fetches_nothing(self):
         for auth_route in (None, {"from": "YRK", "to": "ZZZ"}):
@@ -152,9 +160,108 @@ class ProductionConfigTests(unittest.TestCase):
                 app.check_production_config()
 
     def test_health_check_and_security_headers(self):
-        response = app.app.test_client().get("/healthz")
+        with patch.object(app, "start_background_thread") as ensure:
+            response = app.app.test_client().get("/healthz")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+        self.assertIn("refreshLoop", response.get_json())
+        # Every health check makes sure the refresh loop is still running.
+        ensure.assert_called_once()
+
+
+class RefreshLoopTests(unittest.TestCase):
+    """The refresh loop restarts itself if it isn't ticking in this process."""
+
+    def setUp(self):
+        self.saved = (app._loop_pid, app._loop_generation, app._last_tick)
+        app._loop_pid, app._loop_generation, app._last_tick = None, 0, 0.0
+        app.boards.clear()
+        self.started = []
+        self.patches = [
+            patch.object(app.socketio, "start_background_task",
+                         side_effect=lambda fn, *a: self.started.append((fn, a))),
+            patch.object(app, "check_production_config"),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        app._loop_pid, app._loop_generation, app._last_tick = self.saved
+        app.boards.clear()
+
+    def test_starts_once_while_ticking(self):
+        app.start_background_thread()
+        app.start_background_thread()
+        self.assertEqual(len(self.started), 1)
+        self.assertTrue(app.refresh_loop_status()["running"])
+
+    def test_restarts_when_loop_stops_ticking(self):
+        app.start_background_thread()
+        app._last_tick -= app.LOOP_STALE_SECONDS + 1
+        self.assertFalse(app.refresh_loop_status()["running"])
+        app.start_background_thread()
+        self.assertEqual([a for _, a in self.started], [(1,), (2,)])
+
+    def test_restarts_in_a_forked_process(self):
+        # Started in a parent process: the thread didn't survive the fork.
+        app.start_background_thread()
+        app._loop_pid = -1
+        app.start_background_thread()
+        self.assertEqual(len(self.started), 2)
+
+    def test_old_loop_stops_once_replaced(self):
+        app._loop_generation = 2
+        with patch.object(app.socketio, "sleep") as sleep:
+            app.tick(1)  # returns straight away instead of looping
+        sleep.assert_not_called()
+
+    def test_each_due_route_refreshes_on_its_own_thread(self):
+        slow = app.Board({"from": "YRK", "to": "LDS"})
+        slow.viewers.add("a")
+        slow.refresh_started = app.time.monotonic()  # already refreshing
+        due = app.Board({"from": "NRW", "to": "LST"})
+        due.viewers.add("b")
+        app.boards.update({("YRK", "LDS"): slow, ("NRW", "LST"): due})
+        app._loop_generation = 1
+
+        def stop_after_one_pass(_seconds):
+            app._loop_generation = 2
+
+        with patch.object(app.socketio, "sleep", side_effect=stop_after_one_pass):
+            app.tick(1)
+        self.assertEqual(self.started, [(due.refresh, ())])
+
+    def test_stuck_refresh_is_replaced(self):
+        board = app.Board({"from": "RDG", "to": "PAD"})
+        board.viewers.add("a")
+        board.refresh_started = app.time.monotonic() - app.REFRESH_HUNG_SECONDS - 1
+        self.assertFalse(board.refreshing())
+        with patch.object(app, "RTT_TOKEN", "token"), \
+             patch.object(app, "fetch_and_normalize_trains", return_value=[{"id": 1}]), \
+             patch.object(app, "with_journey_arrivals", side_effect=lambda t, r: t), \
+             patch.object(app.socketio, "emit") as emit:
+            self.assertFalse(board.refresh())
+        emit.assert_called_once()
+        self.assertIsNone(board.refresh_started)
+        self.assertEqual(board.trains, [{"id": 1}])
+
+    def test_late_result_from_stuck_refresh_is_dropped(self):
+        board = app.Board({"from": "RDG", "to": "PAD"})
+
+        def stuck_then_replaced(route):
+            # While this fetch hangs, it's given up on and a newer refresh starts.
+            board.refresh_generation += 1
+            return [{"id": "old"}]
+
+        with patch.object(app, "RTT_TOKEN", "token"), \
+             patch.object(app, "fetch_and_normalize_trains", side_effect=stuck_then_replaced), \
+             patch.object(app, "with_journey_arrivals", side_effect=lambda t, r: t), \
+             patch.object(app.socketio, "emit") as emit:
+            self.assertIsNone(board.refresh())
+        emit.assert_not_called()
+        self.assertEqual(board.trains, [])
 
 
 if __name__ == "__main__":

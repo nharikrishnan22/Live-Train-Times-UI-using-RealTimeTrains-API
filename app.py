@@ -35,6 +35,13 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 # fills in any that aren't set, which is how RTT_TOKEN is kept out of git.
 load_dotenv()
 
+# RTT gives UK clock times and the app compares them with the server's own
+# clock. Hosts such as Render run on UTC, an hour out during British Summer
+# Time, so keep UK time whatever the server is set to (TZ can override).
+os.environ.setdefault("TZ", "Europe/London")
+if hasattr(time, "tzset"):  # not on Windows, which runs on local time anyway
+    time.tzset()
+
 
 def _env_flag(name, default="false"):
     return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
@@ -989,6 +996,11 @@ MAX_ACTIVE_ROUTES = int(os.getenv("MAX_ACTIVE_ROUTES", "10"))
 # A route nobody is watching any more is kept this long (so a quick reload
 # comes back to its departures straight away), then dropped.
 IDLE_ROUTE_SECONDS = 300
+# A refresh normally takes a few seconds. One still running after this long
+# is treated as stuck, and a new one starts in its place.
+REFRESH_HUNG_SECONDS = 120
+# Refreshes slower than this are logged, to show up in the host's logs.
+SLOW_REFRESH_SECONDS = 20
 
 
 def route_codes(route):
@@ -1015,9 +1027,12 @@ class Board:
     def __init__(self, route):
         self.route = route_codes(route)
         self.lock = threading.RLock()
-        # Held while fetching, so the ticker and a new viewer don't both
-        # refresh the same route at once.
-        self.refresh_lock = threading.Lock()
+        # When the refresh in progress started (None when idle), so the
+        # ticker and a new viewer don't both refresh the same route at once
+        # - unless that refresh has been stuck for REFRESH_HUNG_SECONDS.
+        self.refresh_started = None
+        self.refresh_generation = 0
+        self.last_refreshed = None
         self.trains = []
         self.loaded = False
         self.error = None
@@ -1065,8 +1080,16 @@ class Board:
         the Retry-After instead of the usual interval. Returns None when a
         refresh of this route was already running.
         """
-        if not self.refresh_lock.acquire(blocking=False):
-            return None
+        name = f"{self.route['from']}>{self.route['to']}"
+        with self.lock:
+            started = time.monotonic()
+            if self.refreshing(started):
+                return None
+            if self.refresh_started is not None:
+                log.warning("[route %s] refresh stuck for %.0fs - starting another", name, started - self.refresh_started)
+            self.refresh_started = started
+            self.refresh_generation += 1
+            generation = self.refresh_generation
         try:
             rate_limited = False
             if not RTT_TOKEN:
@@ -1077,19 +1100,36 @@ class Board:
                         fetch_and_normalize_trains(self.route), self.route
                     )
                     with self.lock:
+                        if generation != self.refresh_generation:
+                            return None  # gave up on as stuck; a newer one took over
                         self.trains = normalized
                         self.loaded = True
                     self.set_error(None)
                 except Exception as exc:
-                    log.warning("[route %s>%s] RTT refresh error: %s", self.route["from"], self.route["to"], exc)
+                    log.warning("[route %s] RTT refresh error: %s", name, exc)
+                    with self.lock:
+                        if generation != self.refresh_generation:
+                            return None
                     self.record_failure(exc)
                     rate_limited = isinstance(exc, RttRateLimitedError)
+            took = time.monotonic() - started
+            if took > SLOW_REFRESH_SECONDS:
+                log.warning("[route %s] refresh took %.0fs", name, took)
             with self.lock:
                 self.next_refresh = time.monotonic() + next_refresh_delay(rate_limited)
             socketio.emit("train_update", self.update_payload(), to=route_room(self.route))
             return rate_limited
         finally:
-            self.refresh_lock.release()
+            with self.lock:
+                if generation == self.refresh_generation:
+                    self.refresh_started = None
+                    self.last_refreshed = time.monotonic()
+
+    def refreshing(self, now=None):
+        """A refresh is in progress and not yet considered stuck."""
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            return self.refresh_started is not None and now - self.refresh_started < REFRESH_HUNG_SECONDS
 
 
 boards_lock = threading.RLock()
@@ -1175,22 +1215,48 @@ def next_refresh_delay(rate_limited):
 
 
 def boards_due(now=None):
-    """Watched boards whose next refresh time has come."""
+    """Watched boards whose next refresh time has come and that aren't
+    already being refreshed."""
     now = time.monotonic() if now is None else now
     with boards_lock:
-        return [b for b in boards.values() if b.viewers and b.next_refresh <= now]
+        return [
+            b for b in boards.values()
+            if b.viewers and b.next_refresh <= now and not b.refreshing(now)
+        ]
 
 
-def tick():
+# The refresh loop's heartbeat. If it hasn't ticked for LOOP_STALE_SECONDS
+# (it died, got stuck, or was never started in this process - e.g. started
+# in a parent process that then forked), ensure_refresh_loop() starts a new
+# one, and the old one stops if it ever wakes up.
+LOOP_STALE_SECONDS = 90
+loop_lock = threading.Lock()
+_loop_pid = None
+_loop_generation = 0
+_last_tick = 0.0
+
+
+def refresh_loop_status():
+    with loop_lock:
+        running = _loop_pid == os.getpid()
+        age = time.monotonic() - _last_tick if running else None
+    return {"running": running and age < LOOP_STALE_SECONDS, "lastTickSecondsAgo": None if age is None else round(age, 1)}
+
+
+def tick(generation):
     """Background loop: refreshes every route someone is watching, each on
-    its own 30s cycle. Routes nobody is watching aren't fetched at all."""
+    its own 30s cycle. Routes nobody is watching aren't fetched at all.
+    Each refresh runs on its own thread, so a slow route never holds up the
+    others or the loop itself."""
+    global _last_tick
     while True:
+        with loop_lock:
+            if generation != _loop_generation:
+                return
+            _last_tick = time.monotonic()
         try:
             for board in boards_due():
-                if board.refresh():
-                    # Rate limited: the rest would fail without touching
-                    # the network anyway, so wait for the next pass.
-                    break
+                socketio.start_background_task(board.refresh)
             _drop_idle_boards()
         except Exception:
             log.exception("[tick] refresh pass failed")
@@ -1247,8 +1313,22 @@ def index():
 
 @app.route("/healthz")
 def healthz():
-    """For the host's health check: the web process is up and answering."""
-    return jsonify({"status": "ok"})
+    """For the host's health check: the web process is up and answering.
+    Also restarts the refresh loop if it has stopped, and says how long ago
+    it last ticked."""
+    start_background_thread()
+    now = time.monotonic()
+    with boards_lock:
+        watched = [b for b in boards.values() if b.viewers]
+    # Counts and ages only - never which routes people are watching.
+    ages = [now - b.last_refreshed for b in watched if b.last_refreshed is not None]
+    return jsonify({
+        "status": "ok",
+        "refreshLoop": refresh_loop_status(),
+        "watchedRoutes": len(watched),
+        "refreshesRunning": sum(1 for b in watched if b.refresh_started is not None),
+        "oldestRefreshSecondsAgo": round(max(ages), 1) if ages else None,
+    })
 
 
 @app.route("/api/stops")
@@ -1355,6 +1435,9 @@ def on_connect(auth=None):
     browser. A first visit (or a remembered route that's no longer valid)
     has no route: the page asks where they're travelling, and nothing is
     fetched until they pick one."""
+    # Started here as well as in wsgi.py, so the 30s refreshes run however
+    # the server was started (e.g. `gunicorn app:app`). Only starts once.
+    start_background_thread()
     route = None
     if isinstance(auth, dict) and auth.get("route"):
         route, _ = _clean_route(auth["route"])
@@ -1389,21 +1472,29 @@ def on_set_route(data):
         socketio.emit("route_error", {"message": BUSY_MESSAGE}, to=request.sid)
 
 
-background_lock = threading.Lock()
-background_started = False
-
-
 def start_background_thread():
-    """Start the refresh loop once per process. Called by wsgi.py (gunicorn)
-    and by `python app.py`; importing app (e.g. in tests) doesn't start it."""
-    global background_started
-    with background_lock:
-        if background_started:
+    """Make sure this process's refresh loop is running, starting a new one
+    if it was never started here or has stopped ticking. Called from
+    wsgi.py, `python app.py`, every browser connection and every health
+    check. Importing app (e.g. in tests) doesn't start it."""
+    global _loop_pid, _loop_generation, _last_tick
+    with loop_lock:
+        here = _loop_pid == os.getpid()
+        if here and time.monotonic() - _last_tick < LOOP_STALE_SECONDS:
             return
-        background_started = True
-    check_production_config()
-    socketio.start_background_task(tick)
-    log.info("Background refresh loop started")
+        first = _loop_pid is None
+        _loop_pid = os.getpid()
+        _loop_generation += 1
+        generation = _loop_generation
+        # Counts as a tick, so callers arriving while it starts don't start
+        # another one.
+        _last_tick = time.monotonic()
+    if first:
+        check_production_config()
+        log.info("Background refresh loop started (pid %s)", os.getpid())
+    else:
+        log.warning("Refresh loop wasn't running in pid %s - restarted it", os.getpid())
+    socketio.start_background_task(tick, generation)
 
 
 if __name__ == "__main__":
