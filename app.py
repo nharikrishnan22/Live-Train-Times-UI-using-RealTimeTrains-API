@@ -622,6 +622,7 @@ def fetch_calling_points(unique_identity, current_short_codes=None, to_short_cod
 
     for point in points:
         del point["_scheduled_dt"]
+    push_back_held_forecasts(points, now)
     if points:
         points[0]["isOrigin"] = True
         points[-1]["isDestination"] = True
@@ -671,6 +672,50 @@ def _minutes_between(start_hhmm, end_hhmm):
         hour, minute = (int(part) for part in hhmm.split(":"))
         return hour * 60 + minute
     return (to_minutes(end_hhmm) - to_minutes(start_hhmm)) % (24 * 60)
+
+
+def _later_clock_time(a, b):
+    """Whichever of two clock times comes later, reading a gap of under 12
+    hours across midnight as the same night (23:58 then 00:04)."""
+    return b if 0 < _minutes_between(a, b) < 12 * 60 else a
+
+
+def push_back_held_forecasts(points, now):
+    """While a train stands at a stop after it was expected to leave, RTT's
+    forecasts for the stops ahead stop moving, so they show times it can no
+    longer make. Move each one back to the earliest the train can get there:
+    now plus the scheduled run from where it's standing. RTT's own forecast
+    is kept whenever it's already later, and once the train moves on RTT's
+    times take over again. Updates points in place."""
+    reached = [i for i, p in enumerate(points)
+               if p.get("status") in ("departed", "arrived") or p.get("atPlatform") or p.get("hasArrived")]
+    if not reached:
+        return points
+    held = points[reached[-1]]
+    if not held.get("atPlatform") or held.get("time") in (None, "—"):
+        return points
+    now_hhmm = now.strftime("%H:%M")
+    # Overdue once its expected departure minute there is over (and within
+    # 12 hours, so a time later today isn't read as one long past).
+    if not 1 <= _minutes_between(held.get("liveTime") or held["time"], now_hhmm) < 12 * 60:
+        return points
+
+    def earliest(scheduled_hhmm):
+        run = _minutes_between(held["time"], scheduled_hhmm)
+        return (now.replace(second=0, microsecond=0) + timedelta(minutes=run)).strftime("%H:%M")
+
+    for point in points[reached[-1] + 1:]:
+        if point.get("status") != "cancelled" and point.get("time") not in (None, "—"):
+            pushed = _later_clock_time(point.get("liveTime") or point["time"], earliest(point["time"]))
+            if pushed != (point.get("liveTime") or point["time"]):
+                point["liveTime"] = pushed
+                point["expected"] = pushed
+        if point.get("arrivalTime") and not point.get("arrivalCancelled"):
+            current = point.get("arrivalLiveTime") or point["arrivalTime"]
+            pushed = _later_clock_time(current, earliest(point["arrivalTime"]))
+            if pushed != current:
+                point["arrivalLiveTime"] = pushed
+    return points
 
 
 def _held_up_the_line(points, boarding_idx):
