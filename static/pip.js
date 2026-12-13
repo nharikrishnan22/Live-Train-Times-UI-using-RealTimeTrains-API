@@ -50,7 +50,11 @@ async function openPip() {
     });
 
     const container = buildPipDocument(pipWindow);
+    window.__pipDocument = pipWindow.document;
     renderPip(container);
+    // The mini player's own timer keeps the cards' "Retrying in…" countdown
+    // going even while the main tab is hidden and its timers are throttled.
+    pipWindow.setInterval(() => window.updateCardRetries(), 250);
 
     // Keep the mini window in sync whenever the shared state updates or ticks
     window.__pipRender = () => {
@@ -65,6 +69,7 @@ async function openPip() {
     pipWindow.addEventListener("pagehide", () => {
       pipWindow = null;
       window.__pipRender = null;
+      window.__pipDocument = null;
       pipBtn.classList.remove("active");
       pipBtn.textContent = "⧉ Mini Player";
     });

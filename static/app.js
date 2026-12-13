@@ -158,6 +158,13 @@ function renderTrains(trains, container, isPip = false, errorMessage = null) {
     }
     renderOperatorBadge(card.querySelector(".card-operator"), t);
 
+    if (retryDeadline !== null) {
+      const retry = document.createElement("div");
+      retry.className = "card-retry";
+      retry.textContent = cardRetryText(retrySecondsLeft());
+      card.querySelector(".card-main").appendChild(retry);
+    }
+
     const pill = card.querySelector(".status-pill");
     pill.textContent = t.expected;
     pill.className = `status-pill ${statusClass(t.status)}`;
@@ -185,6 +192,41 @@ function renderBoard() {
 
 let feedErrorFrame = null;
 
+// While RTT has us rate limited: the performance.now() time we can retry
+// at, otherwise null. Every departure card counts down to it.
+let retryDeadline = null;
+let cardRetryTimer = null;
+
+function retrySecondsLeft() {
+  return Math.max(0, Math.ceil((retryDeadline - performance.now()) / 1000));
+}
+
+function cardRetryText(secondsLeft) {
+  if (secondsLeft <= 0) return "Retrying now…";
+  const unit = secondsLeft === 1 ? "second" : "seconds";
+  return `Retrying in ${secondsLeft} ${unit}…`;
+}
+
+// Refreshes the countdown on every card, here and in the mini player window.
+// Runs on a timer rather than animation frames: frames stop while this tab
+// is hidden, but the mini player can still be on screen.
+function updateCardRetries() {
+  if (retryDeadline === null) return;
+  const text = cardRetryText(retrySecondsLeft());
+  [document, window.__pipDocument].filter(Boolean).forEach((doc) => {
+    doc.querySelectorAll(".card-retry").forEach((el) => {
+      if (el.textContent !== text) el.textContent = text;
+    });
+  });
+}
+
+function setRetryDeadline(retryAfter) {
+  clearInterval(cardRetryTimer);
+  cardRetryTimer = null;
+  retryDeadline = retryAfter == null ? null : performance.now() + retryAfter * 1000;
+  if (retryDeadline !== null) cardRetryTimer = setInterval(updateCardRetries, 250);
+}
+
 function retryMessage(secondsLeft) {
   if (secondsLeft <= 0) return "Too many requests, retrying now…";
   const unit = secondsLeft === 1 ? "second" : "seconds";
@@ -195,6 +237,7 @@ function retryMessage(secondsLeft) {
 // (HTTP 429): the seconds left and the whole Retry-After wait. Both are
 // relative, so the countdown doesn't depend on this computer's clock.
 function updateFeedErrorBanner(message, retryAfter = null, retryTotal = null) {
+  setRetryDeadline(message ? retryAfter : null);
   const el = document.getElementById("feed-error");
   if (!el) return;
   cancelAnimationFrame(feedErrorFrame);

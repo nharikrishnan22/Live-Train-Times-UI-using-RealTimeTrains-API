@@ -644,6 +644,15 @@ body {
   content: "Platform ";
 }
 
+/* Rate limited (HTTP 429): per-card countdown to the next refresh */
+.card-retry {
+  margin-top: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #c4406a;
+  font-variant-numeric: tabular-nums;
+}
+
 .operator-logo {
   height: 28px;
   width: auto;
@@ -784,6 +793,11 @@ body {
 
 .pip-body .card-dest {
   font-size: 12px;
+}
+
+.pip-body .card-retry {
+  margin-top: 2px;
+  font-size: 10px;
 }
 
 .pip-body .card-plat {
