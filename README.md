@@ -1,8 +1,8 @@
 # Train Tracker
 
 A small Flask app that shows live-updating train departures with data from Real Time Trains API, with a
-floating "mini player" using by the **Document Picture-in-Picture**
-API
+floating "mini player" using the **Document Picture-in-Picture**
+API.
 
 ![alt text](screenshots/pip.png)
 
@@ -12,7 +12,9 @@ API
 
 *   **Flask + Flask-SocketIO backend:** Pushes live updates directly to connected clients in real time.
 *   **Calling Points:** Users can click to expand a train card and view full, stop-by-stop calling points with predicted arrival times.
-*   **Desktop Notifications:** Includes an option to enable desktop alerts, notifying you the moment a specific train is delayed or cancelled.
+*   **Sort Order:** Order the board by *Leaving first* (the default) or *Arriving first*, which shows when each train reaches your destination.
+*   **Operator Filter:** When more than one operator runs the route, pick which operators' trains to show.
+*   **Desktop Notifications:** Watch a train to get desktop alerts when it is delayed, cancelled or back on time, when its platform is announced, confirmed or changed, when it is at the platform, and when a faster train to your destination comes along.
 *   **Document Picture-in-Picture:** Includes a floating "mini player" that stays on top of other windows (supported in Chrome/Edge 116+).
 
 ## Setup
@@ -51,36 +53,47 @@ train-tracker/
 ├── render.yaml           # Render deployment blueprint
 ├── .env.example          # Settings template (copy to .env)
 ├── requirements.txt
+├── Start Train Tracker.bat  # Windows launcher: opens the browser, runs app.py
 ├── templates/
 │   └── index.html        # Main page markup
 ├── static/
-│   ├── style.css          # Dark theme, shared by main page + PiP window
-│   ├── app.js              # Socket.IO client, board rendering, shared state
-│   └── pip.js               # Document Picture-in-Picture logic
+│   ├── style.css         # Dark theme, shared by main page + PiP window
+│   ├── app.js            # Socket.IO client, board rendering, shared state
+│   ├── pip.js            # Document Picture-in-Picture logic
+│   └── operators/        # Operator logos, one SVG per operator code
+├── screenshots/          # Images used in this README
 ├── tests/                # python -m pytest
 └── README.md
 ```
 
 ## RTT API integration
 
-The app is wired to call the RTT location endpoint at:
+`RTT_TOKEN` is not sent to the data endpoints directly. The app first
+exchanges it for a short-lived access token:
 
 ```text
-https://data.rtt.io/gb-nr/location
+POST https://data.rtt.io/api/get_access_token
 ```
 
-It sends the bearer token in the `Authorization` header and uses the
-`Version` header plus query parameters such as `code` and `timeWindow`.
+and sends that access token as a bearer token in the `Authorization` header
+of every other request, fetching a new one when it expires. It calls:
 
-The backend converts each RTT service entry into the UI payload shape used
-by the app:
+| Endpoint | Used for |
+| --- | --- |
+| `GET /gb-nr/location` | The departure board, with query parameters such as `code` and `timeWindow` |
+| `GET /rtt/service` | A train's full calling points, looked up by its `uniqueIdentity` |
+| `GET /data/stops` | The station list behind the From and To boxes |
 
-- `destination`
-- `platform`
-- `time`
-- `status`
-- `expected`
+The backend converts each RTT service entry into the payload the board
+uses. The main fields are:
 
-If the bearer token is missing or the request fails, the app will not have
-any live departures to display, so make sure the environment variables are
-set correctly before launching the server.
+- `destination`, `time` (scheduled departure), `expected`, `status`
+- `platform`, `platformEstimated` (whether the platform is still only planned), `atPlatform`
+- `operatorCode`, `operatorName`
+- `uniqueIdentity`, the key used to fetch calling points
+- `arrival`, `arrivalScheduled`, `journeyMinutes`, `stopsBetween`, when the
+  train's arrival at your To station is known
+
+If `RTT_TOKEN` is missing or the requests fail, the app will not have any
+live departures to display, so make sure the environment variables are set
+correctly before launching the server.
