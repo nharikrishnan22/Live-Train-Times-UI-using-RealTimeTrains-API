@@ -975,6 +975,23 @@ def has_departed(service):
     return isinstance(departure_block, dict) and bool(departure_block.get("realtimeActual"))
 
 
+# RTT's call types a passenger can get on at: a normal stop, or pick up
+# only. ADVERTISED_SET_DOWN (set down only), OPERATIONAL_ONLY and null (no
+# stop planned) can't be boarded.
+BOARDING_CALL_TYPES = {"ADVERTISED_OPEN", "ADVERTISED_PICK_UP"}
+
+
+def can_board(service):
+    """Whether passengers can get on this service at the board's station,
+    by RTT's realtimeCallType there (which reflects changes on the day),
+    falling back to scheduledCallType. Kept if RTT sends neither field."""
+    temporal_data = service.get("temporalData", {}) or {}
+    for field in ("realtimeCallType", "scheduledCallType"):
+        if field in temporal_data:
+            return temporal_data[field] in BOARDING_CALL_TYPES
+    return True
+
+
 def _board_now():
     """The board's notion of "now" - a seam so tests can pin the clock."""
     return datetime.now()
@@ -1023,7 +1040,7 @@ def is_still_on_board(train, now):
 
 def fetch_and_normalize_trains(route=None):
     now = _board_now()
-    services = [s for s in fetch_rtt_services(route) if not has_departed(s)]
+    services = [s for s in fetch_rtt_services(route) if not has_departed(s) and can_board(s)]
     candidates = [normalize_service_to_train(service, 0) for service in services]
     # Filter before taking the first 10, so gone trains don't use up slots.
     candidates = [mark_overdue(t, now) for t in candidates if is_still_on_board(t, now)]

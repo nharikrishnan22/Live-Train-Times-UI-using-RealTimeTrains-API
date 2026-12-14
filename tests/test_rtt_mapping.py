@@ -347,10 +347,18 @@ def _board_at(hour, minute):
     return patch.object(app, "_board_now", return_value=datetime(2026, 12, 11, hour, minute))
 
 
-def _rtt_service(identity, destination, departure=None, arrival=None, platform=None, status=None):
+_UNSET = object()
+
+
+def _rtt_service(identity, destination, departure=None, arrival=None, platform=None, status=None,
+                 call_type=_UNSET, scheduled_call_type=_UNSET):
     """An RTT location-board entry shaped like the live data returned for
     the Sheffield <-> Barnsley boards on 2026-12-11."""
     temporal = {}
+    if call_type is not _UNSET:
+        temporal["realtimeCallType"] = call_type
+    if scheduled_call_type is not _UNSET:
+        temporal["scheduledCallType"] = scheduled_call_type
     if departure is not None:
         temporal["departure"] = departure
     if arrival is not None:
@@ -366,6 +374,44 @@ def _rtt_service(identity, destination, departure=None, arrival=None, platform=N
             "operator": {"code": "NT", "name": "Northern"},
         },
     }
+
+
+class BoardingCallTypeTests(unittest.TestCase):
+    """Only trains a passenger can get on at the board's station are shown:
+    RTT's realtimeCallType there is ADVERTISED_OPEN or ADVERTISED_PICK_UP."""
+
+    def _board(self, *services):
+        with patch.object(app, "fetch_rtt_services", return_value=list(services)), _board_at(21, 0):
+            return [t["destination"] for t in app.fetch_and_normalize_trains()]
+
+    def _service(self, name, **kwargs):
+        return _rtt_service(name, name, departure={"scheduleAdvertised": "2026-12-11T21:30:00",
+                                                   "isCancelled": False}, **kwargs)
+
+    def test_open_and_pick_up_stops_are_shown(self):
+        self.assertEqual(self._board(self._service("Open", call_type="ADVERTISED_OPEN"),
+                                     self._service("PickUp", call_type="ADVERTISED_PICK_UP")),
+                         ["Open", "PickUp"])
+
+    def test_trains_you_cant_get_on_are_left_out(self):
+        self.assertEqual(self._board(self._service("SetDown", call_type="ADVERTISED_SET_DOWN"),
+                                     self._service("Staff", call_type="OPERATIONAL_ONLY"),
+                                     self._service("NoStop", call_type=None),
+                                     self._service("Open", call_type="ADVERTISED_OPEN")),
+                         ["Open"])
+
+    def test_realtime_call_type_wins_over_scheduled(self):
+        # Changed on the day: booked to stop, now set down only.
+        self.assertEqual(self._board(self._service("Changed", call_type="ADVERTISED_SET_DOWN",
+                                                   scheduled_call_type="ADVERTISED_OPEN")), [])
+
+    def test_falls_back_to_scheduled_call_type(self):
+        self.assertEqual(self._board(self._service("SetDown", scheduled_call_type="ADVERTISED_SET_DOWN"),
+                                     self._service("Open", scheduled_call_type="ADVERTISED_OPEN")),
+                         ["Open"])
+
+    def test_kept_when_rtt_sends_no_call_type(self):
+        self.assertEqual(self._board(self._service("Unknown")), ["Unknown"])
 
 
 class SheffieldToBarnsleyTests(unittest.TestCase):
