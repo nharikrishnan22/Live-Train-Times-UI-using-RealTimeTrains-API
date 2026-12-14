@@ -646,9 +646,12 @@ def scheduled_service_destination(unique_identity):
 # --- Arrival at the destination, for "Arriving first" ---
 # The board query only knows when trains leave the boarding station, so each
 # train's calling points are looked up for its arrival at the "to" station.
-# Cached briefly so a 30s refresh doesn't re-fetch all 10 trains every time;
-# arrival forecasts still update within a minute.
-JOURNEY_CACHE_SECONDS = int(os.getenv("JOURNEY_CACHE_SECONDS", "60"))
+# Cached so a 30s refresh doesn't re-fetch all 10 trains every time: 85s
+# means every third refresh (about every 90s), with 5s to spare so a slow
+# lookup's later timestamp doesn't push it to a fourth. Trains held or not
+# recorded leaving still move in the order every refresh - see
+# add_journey_arrivals().
+JOURNEY_CACHE_SECONDS = int(os.getenv("JOURNEY_CACHE_SECONDS", "85"))
 JOURNEY_LOOKUP_WORKERS = 4
 _journey_cache = {}
 _journey_cache_lock = threading.Lock()
