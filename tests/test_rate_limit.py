@@ -77,7 +77,9 @@ class RateLimitTests(unittest.TestCase):
 
     def test_calling_points_429_tells_page_how_long_to_wait(self):
         app._start_rate_limit(2.2)
-        response = app.app.test_client().get("/api/calling-points/gb-nr:A1:2026-12-13")
+        # Already holding a token, so the test doesn't depend on RTT_TOKEN being set.
+        with patch.object(app, "get_access_token", return_value="token"):
+            response = app.app.test_client().get("/api/calling-points/gb-nr:A1:2026-12-13")
         self.assertEqual(response.status_code, 429)
         # Rounded up, so the page never reaches zero before RTT is ready.
         self.assertEqual(response.headers["Retry-After"], "3")
