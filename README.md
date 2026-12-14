@@ -1,6 +1,6 @@
 # Train Tracker
 
-A small Flask app that shows live-updating train departures with data from the [Realtime Trains](https://www.realtimetrains.co.uk/) API, with a
+Flask app that shows live-updating train departures with data from the [Realtime Trains](https://www.realtimetrains.co.uk/) API, with a
 floating "mini player" using the **Document Picture-in-Picture**
 API.
 
@@ -32,7 +32,7 @@ cp .env.example .env   # Windows: copy .env.example .env
 ```
 
 `.env` holds your secrets and is gitignored; `.env.example` is the committed
-template with dummy values. At minimum you need `RTT_TOKEN`, your API token
+template with dummy values. You need a `RTT_TOKEN`, your API token
 from https://api-portal.rtt.io/.
 
 Then start the app:
@@ -49,8 +49,8 @@ Document Picture-in-Picture API is currently Chromium-only).
 ```
 train-tracker/
 ├── app.py                # Flask + Socket.IO backend, RTT API integration
-├── wsgi.py               # Production entry point for gunicorn
-├── render.yaml           # Render deployment blueprint
+├── wsgi.py               
+├── render.yaml           
 ├── .env.example          # Settings template (copy to .env)
 ├── requirements.txt
 ├── Start Train Tracker.bat  # Windows launcher: opens the browser, runs app.py
@@ -61,7 +61,7 @@ train-tracker/
 │   ├── app.js            # Socket.IO client, board rendering, shared state
 │   ├── pip.js            # Document Picture-in-Picture logic
 │   └── operators/        # Operator logos, one SVG per operator code
-├── screenshots/          # Images used in this README
+├── screenshots/          
 ├── tests/                # python -m pytest
 └── README.md
 ```
