@@ -130,6 +130,15 @@ _access_token = None
 # autocomplete and to validate routes a client asks us to switch to.
 stops_lock = threading.RLock()
 _stops_cache = None
+# When the station list is next fetched (monotonic): a day after a good
+# fetch, or a minute after a failed one - so an RTT outage doesn't mean a
+# request per route change, but also doesn't leave the list empty for the
+# rest of the process's life.
+_stops_retry_at = 0.0
+STOPS_RETRY_SECONDS = 60
+# A good list is fetched again after this long, so a server that runs for
+# weeks still picks up new stations.
+STOPS_MAX_AGE_SECONDS = 24 * 60 * 60
 
 
 
@@ -963,6 +972,9 @@ def fetch_stops_from_api():
         token = get_access_token(force_refresh=True)
         payload = _rtt_request(RTT_STOPS_URL, token)
 
+    if isinstance(payload, dict) and payload.get("error"):
+        raise RuntimeError(f"RTT stops error: {payload['error']}")
+
     raw_stops = payload.get("stops", []) if isinstance(payload, dict) else []
 
     stops = [
@@ -979,17 +991,26 @@ def fetch_stops_from_api():
 
 
 def get_stops(force_refresh=False):
-    """Return the cached station list, fetching it on first use (or on demand)."""
-    global _stops_cache
+    """Return the cached station list, fetching it on first use, once it's
+    STOPS_MAX_AGE_SECONDS old, or on demand.
+
+    A failed or empty fetch is never cached: this keeps returning the last
+    good list (or [] if there's never been one) and tries again once
+    STOPS_RETRY_SECONDS have passed."""
+    global _stops_cache, _stops_retry_at
     with stops_lock:
-        if _stops_cache is None or force_refresh:
+        due = time.monotonic() >= _stops_retry_at
+        if due or force_refresh:
             try:
-                _stops_cache = fetch_stops_from_api()
+                stops = fetch_stops_from_api()
+                if not stops:
+                    raise RuntimeError("RTT returned no stations")
+                _stops_cache = stops
+                _stops_retry_at = time.monotonic() + STOPS_MAX_AGE_SECONDS
             except Exception as exc:
                 log.warning("[stops] Unable to fetch station list: %s", exc)
-                if _stops_cache is None:
-                    _stops_cache = []
-        return _stops_cache
+                _stops_retry_at = time.monotonic() + STOPS_RETRY_SECONDS
+        return _stops_cache or []
 
 
 
