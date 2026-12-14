@@ -597,7 +597,7 @@ def _reached(point):
 def mark_passed_without_report(points):
     """A stop with no recorded time that comes before one RTT has recorded
     the train at was passed without a report (as realtimetrains.co.uk puts
-    it): it's shown as passed, reading "No report", not as still to come.
+    it): it's shown as passed, with no time under it, not as still to come.
     Updates points in place."""
     last = max((i for i, p in enumerate(points) if _reached(p)), default=0)
     for point in points[:last]:
