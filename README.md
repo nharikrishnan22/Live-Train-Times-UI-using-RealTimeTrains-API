@@ -1,6 +1,6 @@
 # Train Tracker
 
-A small Flask app that shows live-updating train departures with data from Real Time Trains API, with a
+A small Flask app that shows live-updating train departures with data from the [Realtime Trains](https://www.realtimetrains.co.uk/) API, with a
 floating "mini player" using the **Document Picture-in-Picture**
 API.
 
@@ -97,3 +97,9 @@ uses. The main fields are:
 If `RTT_TOKEN` is missing or the requests fail, the app will not have any
 live departures to display, so make sure the environment variables are set
 correctly before launching the server.
+
+## Credits
+
+Train data is provided by [Realtime Trains](https://www.realtimetrains.co.uk/)
+through the [Realtime Trains API](https://api-portal.rtt.io/). This project is
+not affiliated with or endorsed by Realtime Trains.
