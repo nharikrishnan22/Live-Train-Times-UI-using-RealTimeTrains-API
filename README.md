@@ -66,7 +66,6 @@ train-tracker/
 ├── render.yaml           
 ├── .env.example          # Settings template (copy to .env)
 ├── requirements.txt
-├── Start Train Tracker.bat  # Windows launcher: opens the browser, runs app.py
 ├── templates/
 │   └── index.html        # Main page markup
 ├── static/
