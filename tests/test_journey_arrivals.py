@@ -259,13 +259,22 @@ class AddJourneyArrivalsTests(unittest.TestCase):
         self.assertEqual(train["expected"], "Exp 01:59")
         self.assertIsNone(train["heldAt"])
 
-    def test_cancelled_trains_are_not_looked_up(self):
+    def test_cancelled_trains_are_looked_up_but_get_no_arrival(self):
         trains = [board_train(status="Cancelled")]
-        with patch.object(app, "fetch_calling_points") as fetch:
+        with patch.object(app, "fetch_calling_points", return_value=ELY_TO_CAMBRIDGE) as fetch:
             add_journey_arrivals(trains, "ELY", "CBG")
-        fetch.assert_not_called()
+        fetch.assert_called_once()
+        self.assertEqual(len(trains), 1)
         self.assertIsNone(trains[0]["arrival"])
         self.assertIsNone(trains[0]["arrivalSort"])
+
+    def test_cancelled_train_you_cant_get_off_leaves_the_board(self):
+        dest = point("Cambridge", "20:15", arrival="20:13", to=True)
+        dest["canAlight"] = False
+        trains = [board_train(status="Cancelled")]
+        with patch.object(app, "fetch_calling_points",
+                          return_value=[point("Ely", "19:52", current=True), dest]):
+            self.assertEqual(add_journey_arrivals(trains, "ELY", "CBG"), [])
 
     def test_failed_lookup_only_blanks_that_train(self):
         ok = board_train(uid="gb-nr:OK:2026-12-12")

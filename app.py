@@ -889,7 +889,9 @@ def add_journey_arrivals(train_list, from_code, to_code):
     beyond from_code have left, and trains you can't get off at to_code are
     no use, so both come off the list (in place)."""
     def lookup(train):
-        if train.get("status") == "Cancelled" or not train.get("uniqueIdentity"):
+        # Cancelled trains are looked up too, so they leave the board when
+        # they can't be boarded or got off at, like any other train.
+        if not train.get("uniqueIdentity"):
             return None
         try:
             return journey_arrival(train["uniqueIdentity"], from_code, to_code)
@@ -915,7 +917,9 @@ def add_journey_arrivals(train_list, from_code, to_code):
     for train, info in zip(train_list or [], results):
         train.update({"arrival": None, "arrivalScheduled": None, "stopsBetween": None,
                       "journeyMinutes": None, "arrivalSort": None, "heldAt": None})
-        if not info:
+        # A cancelled train won't get you there, so it has no arrival to
+        # sort by (with "Arriving first" it goes to the bottom).
+        if not info or train.get("status") == "Cancelled":
             continue
         departs = train["_scheduled_dt"] + timedelta(minutes=train.get("_delay_minutes") or 0)
         try:
