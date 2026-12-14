@@ -1,7 +1,7 @@
 import unittest
 from datetime import datetime
 
-from app import _held_up_the_line, is_still_on_board, mark_overdue_at_platform, push_back_held_forecasts
+from app import _held_up_the_line, is_still_on_board, mark_overdue, push_back_held_forecasts
 
 
 def stop(station, time, live=None, status="future", at_platform=False,
@@ -99,14 +99,77 @@ class BoardGraceTests(unittest.TestCase):
                 "_scheduled_dt": datetime(2026, 12, 13, 15, 0), "_delay_minutes": 0}
 
     def test_card_waits_out_grace_period_before_delayed(self):
-        self.assertEqual(mark_overdue_at_platform(self.train(), datetime(2026, 12, 13, 15, 2, 59))["status"], "On time")
-        self.assertEqual(mark_overdue_at_platform(self.train(), datetime(2026, 12, 13, 15, 3))["status"], "Delayed")
+        self.assertEqual(mark_overdue(self.train(), datetime(2026, 12, 13, 15, 2, 59))["status"], "On time")
+        self.assertEqual(mark_overdue(self.train(), datetime(2026, 12, 13, 15, 3))["status"], "Delayed")
 
-    def test_when_trains_leave_the_board_is_unchanged(self):
-        # At the platform: stays however late. Not at the platform: gone once
-        # its departure minute is over, with no grace period.
+    def test_unrecorded_train_stays_on_the_board(self):
+        # Not recorded leaving, at the platform or not: it stays however late
+        # (until RTT records it leaving or it drops out of the lookback).
         self.assertTrue(is_still_on_board(self.train(), datetime(2026, 12, 13, 15, 30)))
-        self.assertFalse(is_still_on_board(self.train(at_platform=False), datetime(2026, 12, 13, 15, 1)))
+        self.assertTrue(is_still_on_board(self.train(at_platform=False), datetime(2026, 12, 13, 15, 30)))
+
+    def test_cancelled_train_leaves_once_its_time_has_passed(self):
+        train = {**self.train(at_platform=False), "status": "Cancelled", "expected": "Cancelled"}
+        self.assertTrue(is_still_on_board(train, datetime(2026, 12, 13, 15, 0, 59)))
+        self.assertFalse(is_still_on_board(train, datetime(2026, 12, 13, 15, 1)))
+
+    def test_unrecorded_train_reads_delayed_after_the_same_grace_period(self):
+        train = self.train(at_platform=False)
+        self.assertEqual(mark_overdue(dict(train), datetime(2026, 12, 13, 15, 2, 59))["status"], "On time")
+        marked = mark_overdue(dict(train), datetime(2026, 12, 13, 15, 3))
+        self.assertEqual((marked["status"], marked["expected"]), ("Delayed", "Delayed"))
+
+    def test_cancelled_train_is_not_marked_delayed(self):
+        train = {**self.train(at_platform=False), "status": "Cancelled", "expected": "Cancelled"}
+        self.assertEqual(mark_overdue(train, datetime(2026, 12, 13, 15, 30))["status"], "Cancelled")
+
+
+class UnrecordedTrainTests(unittest.TestCase):
+    """GW W79342 on 2026-12-14, Newbury 14:12 -> Reading 14:40: RTT had no
+    recorded time anywhere and forecasts equal to the timetable."""
+
+    def no_reports(self):
+        return [
+            stop("Newbury", "14:12", "14:12"),
+            stop("Theale", "14:30", "14:30", arrival="14:29", arrival_live="14:29"),
+            stop("Reading West", "14:37", "14:37", arrival="14:37", arrival_live="14:37"),
+            stop("Reading", "—", "14:40", arrival="14:40", arrival_live="14:40"),
+        ]
+
+    def test_no_reports_at_all_reads_delayed_from_the_first_stop(self):
+        points = push_back_held_forecasts(self.no_reports(), at("14:40"))
+        self.assertEqual([p.get("heldDelayed", False) for p in points], [True, True, True, True])
+        # Still at Newbury as far as anyone knows: Reading is 28 minutes away.
+        self.assertEqual(points[3]["arrivalLiveTime"], "15:08")
+
+    def test_last_recorded_stop_then_nothing(self):
+        points = self.no_reports()
+        points[0].update(status="departed", actual="14:12")
+        points[1].update(status="departed", actual="14:30", hasArrived=True)
+        push_back_held_forecasts(points, at("14:40"))
+        self.assertEqual([p.get("heldDelayed", False) for p in points], [False, False, True, True])
+        # Due at Reading West 14:37, so Reading's 3 minutes on from now.
+        self.assertEqual(points[2]["arrivalLiveTime"], "14:40")
+        self.assertEqual(points[3]["arrivalLiveTime"], "14:43")
+
+    def test_grace_period_before_next_stop_counts_as_overdue(self):
+        points = self.no_reports()
+        points[0].update(status="departed", actual="14:12")
+        points[1].update(status="departed", actual="14:30", hasArrived=True)
+        # Due at Reading West 14:37: not overdue until 14:40.
+        self.assertEqual(push_back_held_forecasts([dict(p) for p in points], at("14:39")), points)
+        self.assertTrue(push_back_held_forecasts([dict(p) for p in points], at("14:40"))[2]["heldDelayed"])
+
+    def test_on_its_way_and_not_yet_due_keeps_rtt_times(self):
+        points = self.no_reports()
+        points[0].update(status="departed", actual="14:12")
+        self.assertEqual(push_back_held_forecasts([dict(p) for p in points], at("14:20")), points)
+
+    def test_fully_recorded_journey_is_untouched(self):
+        points = self.no_reports()
+        for p in points:
+            p.update(status="departed", hasArrived=True)
+        self.assertEqual(push_back_held_forecasts([dict(p) for p in points], at("14:50")), points)
 
 
 if __name__ == "__main__":

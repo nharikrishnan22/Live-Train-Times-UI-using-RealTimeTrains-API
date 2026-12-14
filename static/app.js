@@ -1250,7 +1250,7 @@ function sendDesktopNotification(train, prevDelay = 0) {
   } else if (train.atPlatform) {
     body = "Still at the platform after its departure time";
   } else {
-    body = train.expected || "This train is running late.";
+    body = "Not reported leaving after its departure time";
   }
 
     if (train.platform && train.platform !== "—") {
@@ -1425,11 +1425,12 @@ function checkWatchedTrains(trainList) {
     const shouldNotifyHeld = watched && held && !prev.heldNotified && !arrivedAtPlatform;
     const shouldNotifyAtPlatform = watched && arrivedAtPlatform && t.status !== "Cancelled";
 
-    // A held train has no new time, so keep the last known delay rather than
-    // reading it as 0 - otherwise "Exp 20:55" -> "Delayed" -> "Exp 21:00"
-    // would alert at every step.
+    // A plain "Delayed" (held, or not reported leaving) has no new time, so
+    // keep the last known delay rather than reading it as 0 - otherwise
+    // "Exp 20:55" -> "Delayed" -> "Exp 21:00" would alert at every step.
     const knownDelay = inferDelayMinutes(t);
-    const currentDelay = knownDelay == null ? (held ? prev.delayMinutes || 0 : 0) : knownDelay;
+    const currentDelay =
+      knownDelay == null ? (t.status === "Delayed" ? prev.delayMinutes || 0 : 0) : knownDelay;
     const prevDelay = prev.delayMinutes || 0;
     const delayDiff = Math.abs(currentDelay - prevDelay);
 

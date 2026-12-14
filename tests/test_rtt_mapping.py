@@ -458,7 +458,7 @@ class LateAtPlatformTests(unittest.TestCase):
     def test_rtt_expected_time_still_ahead_is_kept(self):
         self.assertEqual(self._board(20, 50, forecast="2026-12-11T20:55:00"), ("Delayed", "Exp 20:55"))
 
-    def test_only_applies_to_trains_at_the_platform(self):
+    def test_rtt_expected_time_still_ahead_is_kept_away_from_platform(self):
         service = _rtt_service("W12346", "London Kings Cross",
                                departure={"scheduleAdvertised": "2026-12-11T20:42:00",
                                           "realtimeForecast": "2026-12-11T20:55:00", "isCancelled": False})
@@ -547,13 +547,16 @@ class BarnsleyToSheffieldTests(unittest.TestCase):
 
     def test_board_at_2156_matches_realtimetrains(self):
         # The live RTT data at 21:56, which realtimetrains.co.uk showed as
-        # 22:00, 22:11, 22:23, ... - the first two below must not appear.
+        # 22:00, 22:11, 22:23, ... The past cancellation must not appear.
+        # The Nottingham train had no departure recorded, so it stays as
+        # "Delayed" - realtimetrains.co.uk had dropped it, but with no data
+        # the board doesn't assume it has gone.
         services = [
             # Cancelled, and its time has passed.
             _rtt_service("P23849", "Wakefield Kirkgate",
                          departure={"scheduleAdvertised": "2026-12-11T21:22:00",
                                     "isCancelled": True, "cancellationReasonCode": "XR"}),
-            # Forecast stuck at 21:42 with no departure report - long gone.
+            # Forecast stuck at 21:42 with no departure report.
             _rtt_service("G89806", "Nottingham",
                          departure={"scheduleAdvertised": "2026-12-11T21:39:00",
                                     "realtimeForecast": "2026-12-11T21:42:00", "isCancelled": False}),
@@ -571,21 +574,23 @@ class BarnsleyToSheffieldTests(unittest.TestCase):
 
         self.assertEqual(
             [(t["time"], t["expected"]) for t in board],
-            [("22:00", "On time"), ("22:23", "Exp 22:27")],
+            [("21:39", "Delayed"), ("22:00", "On time"), ("22:23", "Exp 22:27")],
         )
-        self.assertEqual([t["id"] for t in board], [1, 2])
+        self.assertEqual([t["id"] for t in board], [1, 2, 3])
 
-    def test_late_train_stays_through_its_expected_minute(self):
+    def test_unrecorded_late_train_reads_delayed_after_grace_period(self):
         service = _rtt_service("G89806", "Nottingham",
                                departure={"scheduleAdvertised": "2026-12-11T21:39:00",
                                           "realtimeForecast": "2026-12-11T21:42:00",
                                           "isCancelled": False})
 
-        for (hour, minute), shown in (((21, 41), True), ((21, 42), True), ((21, 43), False)):
+        for (hour, minute), expected in (((21, 42), "Exp 21:42"), ((21, 44), "Exp 21:42"),
+                                         ((21, 45), "Delayed"), ((22, 5), "Delayed")):
             with self.subTest(now=f"{hour}:{minute}"), \
                     patch.object(app, "fetch_rtt_services", return_value=[service]), \
                     _board_at(hour, minute):
-                self.assertEqual(bool(app.fetch_and_normalize_trains()), shown)
+                [train] = app.fetch_and_normalize_trains()
+                self.assertEqual(train["expected"], expected)
 
 
 class LeedsToSheffieldTests(unittest.TestCase):

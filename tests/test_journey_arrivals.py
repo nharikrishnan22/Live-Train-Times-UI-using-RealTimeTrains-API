@@ -189,6 +189,18 @@ class AddJourneyArrivalsTests(unittest.TestCase):
         order = sorted([held, next_train], key=lambda t: t["arrivalSort"])
         self.assertEqual([t["time"] for t in order], ["21:12", "20:42"])
 
+    def test_unrecorded_overdue_train_arrives_no_sooner_than_now_plus_journey(self):
+        # Not at the platform, but RTT never recorded it leaving: marked
+        # overdue at 20:50, it can't arrive before 20:50 + 49 min either.
+        points = [point("Cambridge", "20:42", current=True),
+                  point("London Kings Cross", "21:32", arrival="21:31", arrival_live="21:31", to=True)]
+        train = board_train("20:42", datetime(2026, 12, 12, 20, 42), uid="gb-nr:GONE:2026-12-12")
+        train["_overdue"] = True
+        with patch.object(app, "fetch_calling_points", return_value=points), \
+                patch.object(app, "_board_now", return_value=datetime(2026, 12, 12, 20, 50)):
+            add_journey_arrivals([train], "CBG", "KGX")
+        self.assertEqual(train["arrivalSort"], "2026-12-12T21:39")
+
     def _held_up_the_line(self, hour, minute, delay=84, reached_loughborough=False):
         # Real RTT data: the 22:32 St Pancras -> Derby standing at Leicester
         # from 01:09, still forecast to leave there at 01:09 and to call at

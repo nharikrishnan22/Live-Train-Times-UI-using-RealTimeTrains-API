@@ -680,35 +680,51 @@ def _later_clock_time(a, b):
 
 
 def push_back_held_forecasts(points, now):
-    """While a train stands at a stop after it was expected to leave (past
-    HELD_GRACE_MINUTES), RTT's forecasts stop moving, so they show times it
-    can no longer make. The stop it's standing at and every stop ahead are
-    flagged heldDelayed - the panel shows them all as "Delayed" - and each
-    stop ahead's times move back to the earliest the train can get there:
-    now plus the scheduled run from where it's standing. Those times aren't
-    shown, but the board sorts and alerts by the arrival they give. RTT's own
-    forecast is kept whenever it's already later, and once the train moves
-    on RTT's times take over again. Updates points in place."""
+    """While a train stands at a stop after it was expected to leave, or
+    hasn't been recorded at the next stop after it was expected there (past
+    HELD_GRACE_MINUTES either way), RTT's forecasts stop moving, so they show
+    times it can no longer make. That stop and every stop ahead are flagged
+    heldDelayed - the panel shows them all as "Delayed" - and each stop
+    ahead's times move back to the earliest the train can get there: now plus
+    the scheduled run from that stop. Those times aren't shown, but the board
+    sorts and alerts by the arrival they give. RTT's own forecast is kept
+    whenever it's already later, and once the train is recorded moving on
+    RTT's times take over again. Updates points in place."""
     reached = [i for i, p in enumerate(points)
                if p.get("status") in ("departed", "arrived") or p.get("atPlatform") or p.get("hasArrived")]
-    if not reached:
-        return points
-    held = points[reached[-1]]
-    if not held.get("atPlatform") or held.get("time") in (None, "—"):
-        return points
+    last = reached[-1] if reached else -1
     now_hhmm = now.strftime("%H:%M")
-    # Overdue once its expected departure minute there, plus the grace
-    # period, is over (and within 12 hours, so a time later today isn't read
-    # as one long past).
-    if not 1 + HELD_GRACE_MINUTES <= _minutes_between(held.get("liveTime") or held["time"], now_hhmm) < 12 * 60:
-        return points
+
+    def overdue(due_hhmm):
+        # Overdue once that minute, plus the grace period, is over (and
+        # within 12 hours, so a time later today isn't read as one long past).
+        return 1 + HELD_GRACE_MINUTES <= _minutes_between(due_hhmm, now_hhmm) < 12 * 60
+
+    if last >= 0 and points[last].get("atPlatform"):
+        # Standing at a stop: due to leave it at its departure time.
+        held = points[last]
+        if held.get("time") in (None, "—") or not overdue(held.get("liveTime") or held["time"]):
+            return points
+        base, first_ahead = held["time"], last + 1
+    else:
+        # Not reported standing anywhere: due at the next stop it hasn't been
+        # recorded at (arriving there, or leaving if it starts there).
+        nxt = next((i for i in range(last + 1, len(points)) if points[i].get("status") != "cancelled"), None)
+        if nxt is None:
+            return points
+        held = points[nxt]
+        base = held.get("arrivalTime") or (held["time"] if held.get("time") not in (None, "—") else None)
+        due = held.get("arrivalLiveTime") or held.get("liveTime") or base
+        if not base or not overdue(due):
+            return points
+        first_ahead = nxt
 
     def earliest(scheduled_hhmm):
-        run = _minutes_between(held["time"], scheduled_hhmm)
+        run = _minutes_between(base, scheduled_hhmm)
         return (now.replace(second=0, microsecond=0) + timedelta(minutes=run)).strftime("%H:%M")
 
     held["heldDelayed"] = True
-    for point in points[reached[-1] + 1:]:
+    for point in points[first_ahead:]:
         if point.get("status") != "cancelled":
             point["heldDelayed"] = True
         if point.get("status") != "cancelled" and point.get("time") not in (None, "—"):
@@ -797,7 +813,7 @@ def apply_held_up_the_line(train, info, departs, arrives):
     """For a train standing at an earlier stop after RTT expected it to
     leave: RTT's later times stop moving while it's held, so its board time
     and arrival can be ones it can no longer make. Like a train held at the
-    boarding station (mark_overdue_at_platform), it then reads "Delayed"
+    boarding station (mark_overdue), it then reads "Delayed"
     with no time, and its arrival is no sooner than now plus its scheduled
     run from where it's held. Returns the corrected arrival."""
     held = info["heldAt"]
@@ -847,6 +863,9 @@ def add_journey_arrivals(train_list, from_code, to_code):
                 arrives = max(arrives, _earliest_arrival_if_left_now(train, info["arrivalScheduled"]))
             elif info.get("heldAt"):
                 arrives = apply_held_up_the_line(train, info, departs, arrives)
+            elif train.get("_overdue"):
+                # Not recorded leaving: it can't arrive sooner than if it left now.
+                arrives = max(arrives, _earliest_arrival_if_left_now(train, info["arrivalScheduled"]))
         except (ValueError, AttributeError):
             continue
         train.update({
@@ -941,25 +960,26 @@ def _expected_departure_passed(train, now, grace_minutes=0):
     return expected_dt + timedelta(minutes=1 + grace_minutes) <= _comparable_now(expected_dt, now)
 
 
-def mark_overdue_at_platform(train, now):
-    """A train still at the platform after the time RTT expected it to leave
-    is late, even if RTT hasn't moved its expected time yet. Show "Delayed"
-    with no time rather than a stale "On time" or "Exp 20:47"."""
-    if (train.get("atPlatform") and train["status"] != "Cancelled"
-            and _expected_departure_passed(train, now, HELD_GRACE_MINUTES)):
+def mark_overdue(train, now):
+    """A train RTT hasn't recorded leaving (whether it's reported at the
+    platform or not) is late once the time RTT expected it to leave, plus
+    HELD_GRACE_MINUTES, is over - even if RTT hasn't moved its expected time.
+    Show "Delayed" with no time rather than a stale "On time" or "Exp 20:47".
+    The grace period covers RTT recording a departure a minute or two late."""
+    if train["status"] != "Cancelled" and _expected_departure_passed(train, now, HELD_GRACE_MINUTES):
         train["status"] = "Delayed"
         train["expected"] = "Delayed"
+        train["_overdue"] = True
     return train
 
 
 def is_still_on_board(train, now):
-    """Whether a (not recorded as departed) train belongs on the board,
-    matching realtimetrains.co.uk: anything RTT reports as at the platform
-    stays, however late; otherwise a train drops off once its expected
-    departure minute has passed. The lookback window otherwise brings back
-    trains that left without RTT recording it (their forecast stuck in the
-    past) and cancelled trains whose time has gone."""
-    if train.get("atPlatform"):
+    """Whether a (not recorded as departed) train belongs on the board. With
+    no departure recorded it may not have left, so it stays - shown as
+    "Delayed" by mark_overdue() - until RTT records it leaving or it drops
+    out of the RTT_LOOKBACK_MINUTES window. A cancelled train leaves once
+    its time has passed."""
+    if train.get("atPlatform") or train["status"] != "Cancelled":
         return True
     return not _expected_departure_passed(train, now)
 
@@ -969,7 +989,7 @@ def fetch_and_normalize_trains(route=None):
     services = [s for s in fetch_rtt_services(route) if not has_departed(s)]
     candidates = [normalize_service_to_train(service, 0) for service in services]
     # Filter before taking the first 10, so gone trains don't use up slots.
-    candidates = [mark_overdue_at_platform(t, now) for t in candidates if is_still_on_board(t, now)]
+    candidates = [mark_overdue(t, now) for t in candidates if is_still_on_board(t, now)]
     candidates.sort(key=lambda t: t["_scheduled_dt"])
     normalized = candidates[:10]
     for idx, train in enumerate(normalized):
