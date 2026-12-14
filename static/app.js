@@ -744,6 +744,10 @@ function applyProgressLineColor(listEl, points, startIdx, atPlatform = false, la
          // expected time has passed, and would otherwise slide down the line.
          const boardingY = getVisualY(points[startIdx]);
          if (boardingY !== null) dotY = boardingY;
+      } else if (reachedIdx === -1 && points.some((p) => p.heldDelayed)) {
+         // Delayed with no stop recorded at all: where it is isn't known,
+         // and the circle would say it's at its first stop - so none.
+         showTrainDot = false;
       } else if (heldIdx !== -1) {
          const heldY = getVisualY(points[heldIdx]);
          if (heldY !== null) dotY = heldY;
