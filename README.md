@@ -1,16 +1,23 @@
 # Train Tracker
 
-Flask app that shows live-updating train departures with data from the [Realtime Trains](https://www.realtimetrains.co.uk/) API, with a
-floating "mini player" using the **Document Picture-in-Picture**
-API.
+A live departure board for your direct train journeys. Users can see which train gets there soonest. Tap the bell on a train to get desktop alerts when it's delayed or changes platform, or when a faster train turns up. Open the
+mini player to keep your trains floating above your other windows.
 
-![alt text](screenshots/pip.png)
+![The mini player floating above other windows](screenshots/pip.png)
 
-![alt text](screenshots/card.png)
+![A train card with its calling points expanded](screenshots/card.png)
+
+## Technologies
+
+*   Python 3.13
+*   Flask 3.0.3 and Flask-SocketIO 5.3.6 on the backend
+*   Plain JavaScript on the frontend, with the Socket.IO 4.7.5 client
+*   Chrome or Edge 116+ for the mini player, which uses the Document
+    Picture-in-Picture API
 
 ## Features
 
-*   **Flask + Flask-SocketIO backend:** Pushes live updates directly to connected clients in real time.
+*   **Live Updates:** The board updates on its own as new data comes in, pushed to the browser over Socket.IO.
 *   **Calling Points:** Users can click to expand a train card and view full, stop-by-stop calling points with predicted arrival times.
 *   **Sort Order:** Order the board by *Leaving first* (the default) or *Arriving first*, which shows when each train reaches your destination.
 *   **Operator Filter:** When more than one operator runs the route, pick which operators' trains to show.
@@ -44,6 +51,12 @@ python app.py
 Then open **http://localhost:5000** in **Chrome or Edge 116+** (the
 Document Picture-in-Picture API is currently Chromium-only).
 
+To run the tests:
+
+```bash
+python -m unittest discover -s tests
+```
+
 ## Project structure
 
 ```
@@ -62,7 +75,7 @@ train-tracker/
 │   ├── pip.js            # Document Picture-in-Picture logic
 │   └── operators/        # Operator logos, one SVG per operator code
 ├── screenshots/          
-├── tests/                # python -m pytest
+├── tests/                # python -m unittest discover -s tests
 └── README.md
 ```
 
