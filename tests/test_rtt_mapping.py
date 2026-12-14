@@ -413,6 +413,25 @@ class BoardingCallTypeTests(unittest.TestCase):
     def test_kept_when_rtt_sends_no_call_type(self):
         self.assertEqual(self._board(self._service("Unknown")), ["Unknown"])
 
+    def cancelled(self, name, call_type):
+        return _rtt_service(name, name, call_type=call_type,
+                            departure={"scheduleAdvertised": "2026-12-11T21:30:00", "isCancelled": True})
+
+    def test_cancelled_train_you_could_have_boarded_shows_as_cancelled(self):
+        # RTT keeps the call type when it cancels a train (seen live on the
+        # Merseyrail 2K35, 2026-12-14), so this one was boardable.
+        with patch.object(app, "fetch_rtt_services",
+                          return_value=[self.cancelled("PickUp", "ADVERTISED_PICK_UP")]), \
+                patch.object(app, "scheduled_service_destination", return_value="PickUp"), \
+                _board_at(21, 0):
+            [train] = app.fetch_and_normalize_trains()
+        self.assertEqual((train["destination"], train["status"]), ("PickUp", "Cancelled"))
+
+    def test_cancelled_train_you_could_never_board_is_left_out(self):
+        self.assertEqual(self._board(self.cancelled("SetDown", "ADVERTISED_SET_DOWN"),
+                                     self.cancelled("Staff", "OPERATIONAL_ONLY"),
+                                     self.cancelled("NoStop", None)), [])
+
 
 class SheffieldToBarnsleyTests(unittest.TestCase):
     """Board from Sheffield (SHF) to Barnsley (BNY), checked against
