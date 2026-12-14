@@ -336,5 +336,58 @@ class RecordedBeyondBoardingTests(unittest.TestCase):
         self.assertEqual(trains[0]["arrival"], "16:47")
 
 
+class DestinationCallTypeTests(unittest.TestCase):
+    """Only trains you can get off at the "to" station: realtimeCallType
+    there is ADVERTISED_OPEN or ADVERTISED_SET_DOWN."""
+
+    def setUp(self):
+        app._journey_cache.clear()
+        self.addCleanup(app._journey_cache.clear)
+
+    def stop_with(self, **call_types):
+        return normalize_calling_point({
+            "location": {"description": "Cambridge", "shortCodes": ["CBG"]},
+            "temporalData": {"arrival": {"scheduleAdvertised": "2026-12-12T20:13:00", "isCancelled": False},
+                             **call_types},
+        }, datetime(2026, 12, 12, 19, 0))
+
+    def test_calling_point_says_whether_you_can_get_off(self):
+        for call_type, can in (("ADVERTISED_OPEN", True), ("ADVERTISED_SET_DOWN", True),
+                               ("ADVERTISED_PICK_UP", False), ("OPERATIONAL_ONLY", False), (None, False)):
+            with self.subTest(call_type=call_type):
+                self.assertIs(self.stop_with(realtimeCallType=call_type)["canAlight"], can)
+
+    def test_realtime_wins_then_scheduled_then_assumed_yes(self):
+        self.assertFalse(self.stop_with(realtimeCallType="ADVERTISED_PICK_UP",
+                                        scheduledCallType="ADVERTISED_OPEN")["canAlight"])
+        self.assertFalse(self.stop_with(scheduledCallType="ADVERTISED_PICK_UP")["canAlight"])
+        self.assertTrue(self.stop_with()["canAlight"])
+
+    def points(self, can_alight):
+        dest = point("Cambridge", "20:15", arrival="20:13", to=True)
+        dest["canAlight"] = can_alight
+        return [point("Ely", "19:52", current=True), dest]
+
+    def test_pick_up_only_at_destination_is_no_use(self):
+        with patch.object(app, "fetch_calling_points", return_value=self.points(False)):
+            self.assertEqual(journey_arrival("gb-nr:A1:2026-12-12", "ELY", "CBG"), {"cantAlight": True})
+
+    def test_set_down_at_destination_gets_an_arrival(self):
+        with patch.object(app, "fetch_calling_points", return_value=self.points(True)):
+            self.assertEqual(journey_arrival("gb-nr:A1:2026-12-12", "ELY", "CBG")["arrival"], "20:13")
+
+    def test_board_drops_trains_you_cant_get_off(self):
+        no_use = board_train(uid="gb-nr:NOPE:2026-12-12")
+        fine = board_train("20:00", datetime(2026, 12, 12, 20, 0), uid="gb-nr:FINE:2026-12-12")
+        no_use["id"], fine["id"] = 1, 2
+
+        def fake_fetch(uid, **kwargs):
+            return self.points("NOPE" not in uid)
+
+        with patch.object(app, "fetch_calling_points", side_effect=fake_fetch):
+            trains = add_journey_arrivals([no_use, fine], "ELY", "CBG")
+        self.assertEqual([(t["uniqueIdentity"], t["id"]) for t in trains], [("gb-nr:FINE:2026-12-12", 1)])
+
+
 if __name__ == "__main__":
     unittest.main()

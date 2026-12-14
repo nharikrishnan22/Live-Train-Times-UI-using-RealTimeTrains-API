@@ -584,6 +584,7 @@ def normalize_calling_point(location, now, current_short_codes=None, to_short_co
         # these rather than letting it run on by its forecast times.
         "atPlatform": temporal_data.get("status") == "AT_PLATFORM",
         "hasArrived": bool(arrival_block and arrival_block.get("realtimeActual")),
+        "canAlight": call_allows(temporal_data, ALIGHTING_CALL_TYPES),
         "_scheduled_dt": scheduled_dt,
     }
 
@@ -592,6 +593,24 @@ def _reached(point):
     """RTT has recorded the train at this stop (or standing there)."""
     return (point.get("status") in ("departed", "arrived")
             or bool(point.get("atPlatform")) or bool(point.get("hasArrived")))
+
+
+# RTT's call types a passenger can get on at (a normal stop, or pick up
+# only) and get off at (a normal stop, or set down only). OPERATIONAL_ONLY
+# and null (no stop planned) allow neither.
+BOARDING_CALL_TYPES = {"ADVERTISED_OPEN", "ADVERTISED_PICK_UP"}
+ALIGHTING_CALL_TYPES = {"ADVERTISED_OPEN", "ADVERTISED_SET_DOWN"}
+
+
+def call_allows(temporal_data, allowed):
+    """Whether a stop's call type is one of `allowed`, by RTT's
+    realtimeCallType (which reflects changes on the day), falling back to
+    scheduledCallType. True if RTT sends neither field."""
+    temporal_data = temporal_data or {}
+    for field in ("realtimeCallType", "scheduledCallType"):
+        if field in temporal_data:
+            return temporal_data[field] in allowed
+    return True
 
 
 def mark_passed_without_report(points):
@@ -784,7 +803,9 @@ def journey_arrival(unique_identity, from_code, to_code):
     {"arrival", "arrivalScheduled", "stopsBetween"}, or None if the service
     doesn't reach to_code after boarding (or is cancelled there). Has
     "leftBoarding": True instead if RTT has recorded it at a stop after
-    from_code - it's gone, even with no departure recorded there."""
+    from_code - it's gone, even with no departure recorded there - or
+    "cantAlight": True if passengers can't get off at to_code (pick up
+    only, or not a passenger stop)."""
     key = (unique_identity, from_code, to_code)
     now = datetime.now()
     with _journey_cache_lock:
@@ -801,6 +822,8 @@ def journey_arrival(unique_identity, from_code, to_code):
     result = None
     if boarding_idx is not None and any(_reached(p) for p in points[boarding_idx + 1:]):
         result = {"leftBoarding": True}
+    elif dest_idx is not None and not points[dest_idx].get("canAlight", True):
+        result = {"cantAlight": True}
     elif dest_idx is not None:
         dest = points[dest_idx]
         scheduled = dest.get("arrivalTime") or (dest.get("time") if dest.get("time") != "—" else None)
@@ -863,7 +886,8 @@ def add_journey_arrivals(train_list, from_code, to_code):
     arrivalSort (a sortable "YYYY-MM-DDTHH:MM" string) to each train, or
     None for each if unknown, plus heldAt (see apply_held_up_the_line).
     A failed lookup only blanks that one train. Trains RTT has recorded
-    beyond from_code have left, so they come off the list (in place)."""
+    beyond from_code have left, and trains you can't get off at to_code are
+    no use, so both come off the list (in place)."""
     def lookup(train):
         if train.get("status") == "Cancelled" or not train.get("uniqueIdentity"):
             return None
@@ -880,7 +904,7 @@ def add_journey_arrivals(train_list, from_code, to_code):
             results = list(pool.map(lookup, train_list))
 
     gone = {id(train) for train, info in zip(train_list or [], results)
-            if info and info.get("leftBoarding")}
+            if info and (info.get("leftBoarding") or info.get("cantAlight"))}
     if gone:
         pairs = [(t, i) for t, i in zip(train_list, results) if id(t) not in gone]
         train_list[:] = [t for t, _ in pairs]
@@ -975,21 +999,9 @@ def has_departed(service):
     return isinstance(departure_block, dict) and bool(departure_block.get("realtimeActual"))
 
 
-# RTT's call types a passenger can get on at: a normal stop, or pick up
-# only. ADVERTISED_SET_DOWN (set down only), OPERATIONAL_ONLY and null (no
-# stop planned) can't be boarded.
-BOARDING_CALL_TYPES = {"ADVERTISED_OPEN", "ADVERTISED_PICK_UP"}
-
-
 def can_board(service):
-    """Whether passengers can get on this service at the board's station,
-    by RTT's realtimeCallType there (which reflects changes on the day),
-    falling back to scheduledCallType. Kept if RTT sends neither field."""
-    temporal_data = service.get("temporalData", {}) or {}
-    for field in ("realtimeCallType", "scheduledCallType"):
-        if field in temporal_data:
-            return temporal_data[field] in BOARDING_CALL_TYPES
-    return True
+    """Whether passengers can get on this service at the board's station."""
+    return call_allows(service.get("temporalData"), BOARDING_CALL_TYPES)
 
 
 def _board_now():
