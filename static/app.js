@@ -1608,10 +1608,11 @@ const sortToggle = document.getElementById("sort-toggle");
 
 // --- Leaving first / Arriving first ---
 // Also a personal view setting saved per route, like the operator filter.
-// Defaults to "Arriving first". Trains with no known arrival (cancelled, or
-// the server's lookup failed) go to the bottom in departure order.
+// Defaults to "Leaving first". With "Arriving first", trains with no known
+// arrival (cancelled, or the server's lookup failed) go to the bottom in
+// departure order.
 const SORT_STORAGE_KEY = "train-tracker-sort-order";
-let sortOrder = "arr";
+let sortOrder = "dep";
 
 function readSortStore() {
   try {
@@ -1854,7 +1855,7 @@ if (filterWrap && operatorFilterBtn && operatorMenu) {
     operatorRouteKey = key;
     const saved = readOperatorFilterStore()[key];
     hiddenOperators = new Set(Array.isArray(saved) ? saved : []);
-    sortOrder = readSortStore()[key] === "dep" ? "dep" : "arr";
+    sortOrder = readSortStore()[key] === "arr" ? "arr" : "dep";
     setOperatorMenuOpen(false);
     renderOperatorFilter();
     renderBoard();
