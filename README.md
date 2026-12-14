@@ -11,7 +11,7 @@ mini player to keep your trains floating above your other windows.
 
 *   Python 3.13
 *   Flask 3.0.3 and Flask-SocketIO 5.3.6 on the backend
-*   Plain JavaScript on the frontend, with the Socket.IO 4.7.5 client
+*   Vanilla JavaScript with the Socket.IO 4.7.5 client
 *   Chrome or Edge 116+ for the mini player, which uses the Document
     Picture-in-Picture API
 
