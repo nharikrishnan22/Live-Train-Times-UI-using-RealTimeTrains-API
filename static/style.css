@@ -857,6 +857,20 @@ body {
   text-align: center;
 }
 
+.site-footer {
+  max-width: 560px;
+  margin: 0 auto;
+  padding: 0 16px 28px;
+  color: var(--text-dim);
+  font-size: 13px;
+  text-align: center;
+}
+
+.site-footer a {
+  color: var(--navy);
+  font-weight: 600;
+}
+
 .hidden { display: none !important; }
 
 /* ---- PiP mini tracker (rendered inside the floating window) ---- */
