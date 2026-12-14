@@ -289,5 +289,52 @@ class AddJourneyArrivalsTests(unittest.TestCase):
         self.assertIsNone(trains[0]["arrival"])
 
 
+class RecordedBeyondBoardingTests(unittest.TestCase):
+    """Y42626 on 2026-12-14: no report at Bolton, but recorded at Salford
+    Crescent at 16:22 - the Bolton board still had it as "Delayed"."""
+
+    def setUp(self):
+        app._journey_cache.clear()
+        self.addCleanup(app._journey_cache.clear)
+
+    def points(self, salford_recorded=True):
+        return [
+            point("Bromley Cross", "15:50", "16:02", status="departed"),
+            point("Bolton", "15:58", "15:58", current=True),
+            point("Salford Crescent", "16:09", "16:22", arrival="16:09", arrival_live="16:22",
+                  status="departed" if salford_recorded else "future"),
+            point("Manchester Oxford Road", "16:17", arrival="16:17", arrival_live="16:30", to=True),
+        ]
+
+    def test_recorded_after_boarding_means_it_has_left(self):
+        with patch.object(app, "fetch_calling_points", return_value=self.points()):
+            self.assertEqual(journey_arrival("gb-nr:Y42626:2026-12-14", "BON", "MCO"),
+                             {"leftBoarding": True})
+
+    def test_recorded_only_before_boarding_has_not_left(self):
+        with patch.object(app, "fetch_calling_points", return_value=self.points(salford_recorded=False)):
+            info = journey_arrival("gb-nr:Y42626:2026-12-14", "BON", "MCO")
+        self.assertNotIn("leftBoarding", info)
+        self.assertEqual(info["arrival"], "16:30")
+
+    def test_board_drops_it_and_renumbers(self):
+        gone = board_train("15:58", datetime(2026, 12, 14, 15, 58), status="Delayed",
+                           uid="gb-nr:Y42626:2026-12-14")
+        later = board_train("16:28", datetime(2026, 12, 14, 16, 28), uid="gb-nr:Y42630:2026-12-14")
+        gone["id"], later["id"] = 1, 2
+        later_points = [point("Bolton", "16:28", current=True),
+                        point("Manchester Oxford Road", "16:47", arrival="16:47", to=True)]
+
+        def fake_fetch(uid, **kwargs):
+            return self.points() if "Y42626" in uid else later_points
+
+        trains = [gone, later]
+        with patch.object(app, "fetch_calling_points", side_effect=fake_fetch):
+            result = add_journey_arrivals(trains, "BON", "MCO")
+        self.assertEqual([(t["time"], t["id"]) for t in result], [("16:28", 1)])
+        self.assertIs(result, trains)
+        self.assertEqual(trains[0]["arrival"], "16:47")
+
+
 if __name__ == "__main__":
     unittest.main()

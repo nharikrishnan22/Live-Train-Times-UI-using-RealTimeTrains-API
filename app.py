@@ -588,6 +588,25 @@ def normalize_calling_point(location, now, current_short_codes=None, to_short_co
     }
 
 
+def _reached(point):
+    """RTT has recorded the train at this stop (or standing there)."""
+    return (point.get("status") in ("departed", "arrived")
+            or bool(point.get("atPlatform")) or bool(point.get("hasArrived")))
+
+
+def mark_passed_without_report(points):
+    """A stop with no recorded time that comes before one RTT has recorded
+    the train at was passed without a report (as realtimetrains.co.uk puts
+    it): it's shown as passed, reading "No report", not as still to come.
+    Updates points in place."""
+    last = max((i for i, p in enumerate(points) if _reached(p)), default=0)
+    for point in points[:last]:
+        if point.get("status") == "future" and not _reached(point):
+            point["status"] = "departed"
+            point["noReport"] = True
+    return points
+
+
 def fetch_calling_points(unique_identity, current_short_codes=None, to_short_codes=None):
     """Fetch the full stop-by-stop calling points for one service from
     RTT's /rtt/service lookup, keyed by its uniqueIdentity (e.g.
@@ -621,6 +640,7 @@ def fetch_calling_points(unique_identity, current_short_codes=None, to_short_cod
 
     for point in points:
         del point["_scheduled_dt"]
+    mark_passed_without_report(points)
     push_back_held_forecasts(points, now)
     if points:
         points[0]["isOrigin"] = True
@@ -762,7 +782,9 @@ def _held_up_the_line(points, boarding_idx):
 def journey_arrival(unique_identity, from_code, to_code):
     """Arrival details at to_code for one service boarded at from_code:
     {"arrival", "arrivalScheduled", "stopsBetween"}, or None if the service
-    doesn't reach to_code after boarding (or is cancelled there)."""
+    doesn't reach to_code after boarding (or is cancelled there). Has
+    "leftBoarding": True instead if RTT has recorded it at a stop after
+    from_code - it's gone, even with no departure recorded there."""
     key = (unique_identity, from_code, to_code)
     now = datetime.now()
     with _journey_cache_lock:
@@ -777,7 +799,9 @@ def journey_arrival(unique_identity, from_code, to_code):
                      if p.get("isToStation") and (boarding_idx is None or i > boarding_idx)), None)
 
     result = None
-    if dest_idx is not None:
+    if boarding_idx is not None and any(_reached(p) for p in points[boarding_idx + 1:]):
+        result = {"leftBoarding": True}
+    elif dest_idx is not None:
         dest = points[dest_idx]
         scheduled = dest.get("arrivalTime") or (dest.get("time") if dest.get("time") != "—" else None)
         live = dest.get("arrivalLiveTime") or dest.get("liveTime")
@@ -838,7 +862,8 @@ def add_journey_arrivals(train_list, from_code, to_code):
     """Adds arrival, arrivalScheduled, stopsBetween, journeyMinutes and
     arrivalSort (a sortable "YYYY-MM-DDTHH:MM" string) to each train, or
     None for each if unknown, plus heldAt (see apply_held_up_the_line).
-    A failed lookup only blanks that one train."""
+    A failed lookup only blanks that one train. Trains RTT has recorded
+    beyond from_code have left, so they come off the list (in place)."""
     def lookup(train):
         if train.get("status") == "Cancelled" or not train.get("uniqueIdentity"):
             return None
@@ -853,6 +878,15 @@ def add_journey_arrivals(train_list, from_code, to_code):
     else:
         with ThreadPoolExecutor(max_workers=JOURNEY_LOOKUP_WORKERS) as pool:
             results = list(pool.map(lookup, train_list))
+
+    gone = {id(train) for train, info in zip(train_list or [], results)
+            if info and info.get("leftBoarding")}
+    if gone:
+        pairs = [(t, i) for t, i in zip(train_list, results) if id(t) not in gone]
+        train_list[:] = [t for t, _ in pairs]
+        results = [i for _, i in pairs]
+        for idx, train in enumerate(train_list):
+            train["id"] = idx + 1
 
     for train, info in zip(train_list or [], results):
         train.update({"arrival": None, "arrivalScheduled": None, "stopsBetween": None,

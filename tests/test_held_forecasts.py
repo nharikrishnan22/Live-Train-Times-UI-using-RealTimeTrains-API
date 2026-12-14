@@ -1,7 +1,8 @@
 import unittest
 from datetime import datetime
 
-from app import _held_up_the_line, is_still_on_board, mark_overdue, push_back_held_forecasts
+from app import (_held_up_the_line, is_still_on_board, mark_overdue, mark_passed_without_report,
+                 push_back_held_forecasts)
 
 
 def stop(station, time, live=None, status="future", at_platform=False,
@@ -170,6 +171,45 @@ class UnrecordedTrainTests(unittest.TestCase):
         for p in points:
             p.update(status="departed", hasArrived=True)
         self.assertEqual(push_back_held_forecasts([dict(p) for p in points], at("14:50")), points)
+
+
+class PassedWithoutReportTests(unittest.TestCase):
+    """Y42626 on 2026-12-14: no report at Bolton, recorded at Salford Crescent."""
+
+    def points(self):
+        return [
+            stop("Bromley Cross", "15:50", "16:02", status="departed", actual="16:02"),
+            stop("Bolton", "15:58", "15:58"),
+            stop("Salford Crescent", "16:09", "16:22", status="departed", actual="16:22"),
+            stop("Manchester Oxford Road", "16:17", "16:30", arrival="16:17", arrival_live="16:30"),
+        ]
+
+    def test_stop_before_a_recorded_one_is_passed(self):
+        points = mark_passed_without_report(self.points())
+        self.assertEqual((points[1]["status"], points[1].get("noReport")), ("departed", True))
+
+    def test_recorded_stops_and_stops_ahead_are_untouched(self):
+        points = mark_passed_without_report(self.points())
+        self.assertEqual([p.get("noReport", False) for p in points], [False, True, False, False])
+        self.assertEqual(points[3]["status"], "future")
+
+    def test_nothing_recorded_changes_nothing(self):
+        points = [stop("Bolton", "15:58", "15:58"), stop("Salford Crescent", "16:09", "16:09")]
+        self.assertEqual(mark_passed_without_report([dict(p) for p in points]), points)
+
+    def test_cancelled_stop_stays_cancelled(self):
+        points = self.points()
+        points[1]["status"] = "cancelled"
+        self.assertEqual(mark_passed_without_report(points)[1]["status"], "cancelled")
+
+    def test_no_report_stop_is_not_where_a_held_train_is_placed(self):
+        # Passed Bolton unreported, then nothing more: held logic looks
+        # past Bolton, to the next stop after the last recorded one.
+        points = self.points()
+        points[2].update(status="future", actual=None)
+        points[0]["hasArrived"] = True
+        mark_passed_without_report(points)
+        self.assertNotIn("noReport", points[1])
 
 
 if __name__ == "__main__":

@@ -546,6 +546,10 @@ function buildCallingPointLi(point) {
     due.textContent = "Cancelled";
   } else if (["departed", "arrived"].includes(point.status) && point.actual) {
     due.textContent = point.actual;
+  } else if (point.noReport) {
+    // Recorded at a later stop, but not here: passed, time unknown - so
+    // no time under it.
+    due.textContent = "";
   } else if (heldDelayed) {
     // RTT's times stop moving while a train is held, so there's no honest
     // time to show - the same "Delayed" the card shows.
