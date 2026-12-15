@@ -71,7 +71,8 @@ class JourneyArrivalTests(unittest.TestCase):
     def test_uses_arrival_time_and_counts_stops_between(self):
         with patch.object(app, "fetch_calling_points", return_value=ELY_TO_CAMBRIDGE) as fetch:
             info = journey_arrival("gb-nr:A1:2026-12-12", "ELY", "CBG")
-        self.assertEqual(info, {"arrival": "20:13", "arrivalScheduled": "20:13", "stopsBetween": 2})
+        self.assertEqual((info["arrival"], info["arrivalScheduled"], info["stopsBetween"]),
+                         ("20:13", "20:13", 2))
         fetch.assert_called_once_with("gb-nr:A1:2026-12-12", current_short_codes=["ELY"],
                                       to_short_codes=["CBG"], timetable_only=False)
 
@@ -258,6 +259,85 @@ class AddJourneyArrivalsTests(unittest.TestCase):
         train = self._held_up_the_line(1, 47, reached_loughborough=True)
         self.assertEqual(train["expected"], "Exp 01:59")
         self.assertIsNone(train["heldAt"])
+
+    def _quiet_up_the_line(self, now_hhmm, fetched_hhmm=None, delay=24, heworth=None, timetable_only=False):
+        # Real RTT data, 2026-12-15: the 12:40 Newcastle -> Middlesbrough left
+        # at 13:05 and wasn't recorded again (line blocked), still forecast at
+        # Heworth at 13:11 and to leave Hartlepool (boarding) at 13:51.
+        points = [
+            point("Newcastle", "12:40", live="13:05", status="departed"),
+            point("Heworth", "12:47", live="13:12", arrival="12:46", arrival_live="13:11"),
+            point("Sunderland", "13:01", live="13:25", arrival="13:00", arrival_live="13:24"),
+            point("Hartlepool", "13:27", live="13:51", arrival="13:27", arrival_live="13:50", current=True),
+            point("Middlesbrough", "13:59", live="14:22", arrival="13:59", arrival_live="14:22", to=True),
+        ]
+        points[1].update(heworth or {})
+
+        def clock(hhmm):
+            return datetime(2026, 12, 15, *map(int, hhmm.split(":")))
+
+        if not timetable_only:
+            app.push_back_held_forecasts(points, clock(fetched_hhmm or now_hhmm))
+        train = board_train("13:27", datetime(2026, 12, 15, 13, 27), delay=delay, status="Delayed",
+                            uid="gb-nr:W09564:2026-12-15")
+        train.update(expected="Exp 13:51", timetableOnly=timetable_only)
+        with patch.object(app, "fetch_calling_points", return_value=points), \
+                patch.object(app, "_board_now", return_value=clock(now_hhmm)):
+            add_journey_arrivals([train], "HPL", "MBR")
+        return train
+
+    def test_not_recorded_at_next_stop_reads_delayed(self):
+        # At 13:38 it's still 41 min from Hartlepool and 73 from Middlesbrough.
+        train = self._quiet_up_the_line("13:38")
+        self.assertEqual((train["status"], train["expected"]), ("Delayed", "Delayed"))
+        self.assertEqual(train["arrivalSort"], "2026-12-15T14:51")
+        # Not known to be standing anywhere, so it isn't "Held at" a station.
+        self.assertIsNone(train["heldAt"])
+        self.assertEqual(train["notReportedAt"], "Heworth")
+
+    def test_not_recorded_at_next_stop_waits_out_grace_period(self):
+        # Expected at Heworth at 13:11, so not overdue until 13:14.
+        self.assertEqual(self._quiet_up_the_line("13:13")["expected"], "Exp 13:51")
+        self.assertEqual(self._quiet_up_the_line("13:14")["expected"], "Delayed")
+
+    def test_goes_quiet_between_lookups(self):
+        # Looked up at 13:13 and cached: still noticed at 13:14.
+        self.assertEqual(self._quiet_up_the_line("13:14", fetched_hhmm="13:13")["expected"], "Delayed")
+
+    def test_looked_up_again_before_being_called_late(self):
+        points = [
+            point("Heworth", "12:47", arrival="12:46", arrival_live="13:11"),
+            point("Hartlepool", "13:27", live="13:51", current=True),
+            point("Middlesbrough", "13:59", arrival="13:59", to=True),
+        ]
+
+        def lookup(*hms):
+            with patch.object(app, "datetime", wraps=datetime) as clock:
+                clock.now.return_value = datetime(2026, 12, 15, *hms)
+                return journey_arrival("gb-nr:W09564:2026-12-15", "HPL", "MBR")
+
+        with patch.object(app, "fetch_calling_points", return_value=points) as fetch:
+            lookup(13, 13, 10)
+            lookup(13, 13, 50)
+            self.assertEqual(fetch.call_count, 1)
+            lookup(13, 14, 5)   # overdue since the last lookup
+            self.assertEqual(fetch.call_count, 2)
+            lookup(13, 14, 35)  # already checked
+            self.assertEqual(fetch.call_count, 2)
+
+    def test_quiet_train_keeps_a_time_it_can_still_make(self):
+        train = self._quiet_up_the_line("13:38", delay=60)  # expected 14:27
+        self.assertEqual(train["expected"], "Exp 13:51")
+        self.assertIsNone(train["notReportedAt"])
+
+    def test_recorded_at_next_stop_keeps_rtt_time(self):
+        train = self._quiet_up_the_line("13:20", heworth={"status": "departed"})
+        self.assertEqual(train["expected"], "Exp 13:51")
+        self.assertIsNone(train["notReportedAt"])
+
+    def test_timetable_only_bus_is_never_held_up_the_line(self):
+        train = self._quiet_up_the_line("13:38", timetable_only=True)
+        self.assertEqual(train["expected"], "Exp 13:51")
 
     def test_cancelled_trains_are_looked_up_but_get_no_arrival(self):
         trains = [board_train(status="Cancelled")]

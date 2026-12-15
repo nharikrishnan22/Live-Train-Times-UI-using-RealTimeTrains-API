@@ -68,7 +68,7 @@ class HeldForecastTests(unittest.TestCase):
         # still see York's RTT time (15:00), not the moved-up 15:10.
         points = push_back_held_forecasts(self.held_at_york(), at("15:10"))
         self.assertEqual(_held_up_the_line(points, 2),
-                         {"station": "York", "time": "15:00", "liveTime": "15:00"})
+                         {"index": 1, "station": "York", "standing": True, "time": "15:00", "liveTime": "15:00"})
 
     def test_moving_train_keeps_rtt_times(self):
         points = self.held_at_york()

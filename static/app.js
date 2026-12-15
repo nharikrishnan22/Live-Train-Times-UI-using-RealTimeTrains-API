@@ -1393,6 +1393,8 @@ function sendDesktopNotification(train, prevDelay = 0) {
     }
   } else if (train.atPlatform) {
     body = "Still at the platform after its departure time";
+  } else if (train.notReportedAt) {
+    body = `Not reported at ${train.notReportedAt} yet, so it can't leave at its expected time`;
   } else {
     body = "Not reported leaving after its departure time";
   }
