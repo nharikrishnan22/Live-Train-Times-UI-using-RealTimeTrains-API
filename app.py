@@ -425,15 +425,11 @@ def _rtt_request(url, bearer_token, method="GET"):
             return json.loads(body) if body else {}
     except urllib.error.HTTPError as exc:
         error_text = exc.read().decode("utf-8", "ignore")
-        # RTT signals an expired/invalid token two different ways: some
-        # endpoints return HTTP 200 with {"error": "Invalid or expired
-        # token"} in the body (handled by callers below), others return a
-        # genuine HTTP 401. That second case used to surface here as a plain
-        # RuntimeError, which callers had no way to distinguish from any
-        # other RTT API failure - so the token never got refreshed and every
-        # subsequent request kept failing with 401 until the process
-        # restarted. Raise a distinct type so callers can catch it and retry
-        # with a freshly fetched token.
+        # RTT answers an expired/invalid token with HTTP 401 (and {"error":
+        # "Invalid or expired token"} in the body). Raise a distinct type so
+        # rtt_get() can tell it from any other failure and retry with a
+        # freshly fetched token - otherwise every request would keep failing
+        # with 401 until the process restarted.
         if exc.code == 401:
             raise RttTokenExpiredError(f"RTT API error {exc.code}: {error_text}") from exc
         if exc.code == 429:
@@ -469,31 +465,29 @@ def get_access_token(force_refresh=False):
         return _access_token
 
 
+def rtt_get(url, what):
+    """GET an RTT data endpoint with the cached access token, fetching a new
+    token and retrying once if RTT says it has expired (HTTP 401).
+
+    An error RTT reports in a successful response raises RuntimeError ("RTT
+    <what> error: ...") rather than coming back as a payload. Otherwise
+    callers would read it as an empty result - "zero departures", say - and
+    wipe a board that already has good data on it; raising lets them keep it."""
+    try:
+        payload = _rtt_request(url, get_access_token())
+    except RttTokenExpiredError:
+        payload = _rtt_request(url, get_access_token(force_refresh=True))
+
+    if isinstance(payload, dict) and payload.get("error"):
+        raise RuntimeError(f"RTT {what} error: {payload['error']}")
+    return payload
+
+
 def fetch_rtt_services(route):
-    """Fetch services from the RTT location endpoint, refreshing the access token once if it's stale."""
+    """Fetch services from the RTT location endpoint."""
     params = build_rtt_params(route=route)
     url = f"{RTT_BASE_URL}/{RTT_NAMESPACE}/location?{urlencode(params)}"
-
-    token = get_access_token()
-    try:
-        payload = _rtt_request(url, token)
-    except RttTokenExpiredError:
-        token = get_access_token(force_refresh=True)
-        payload = _rtt_request(url, token)
-
-    if isinstance(payload, dict) and payload.get("error") == "Invalid or expired token":
-        token = get_access_token(force_refresh=True)
-        payload = _rtt_request(url, token)
-
-    # If RTT is still reporting an error after the retry (expired token even
-    # after a refresh, or some other API error), don't silently fall through
-    # to an empty services list - that reads to refresh_and_broadcast() as
-    # "zero departures" and wipes a board that may already have good data on
-    # it. Raise instead so the caller can keep the existing board as-is.
-    if isinstance(payload, dict) and payload.get("error"):
-        raise RuntimeError(f"RTT location error: {payload['error']}")
-
-    return payload.get("services", [])
+    return rtt_get(url, "location").get("services", [])
 
 
 def _calling_point_status(actual_dt, is_cancelled, now):
@@ -641,20 +635,7 @@ def fetch_calling_points(unique_identity, current_short_codes=None, to_short_cod
     "gb-nr:C82320:2026-07-26" - namespace:identity:departureDate, taken
     straight from that service's scheduleMetadata.uniqueIdentity)."""
     url = f"{RTT_BASE_URL}/rtt/service?{urlencode({'uniqueIdentity': unique_identity}, safe=':')}"
-
-    token = get_access_token()
-    try:
-        payload = _rtt_request(url, token)
-    except RttTokenExpiredError:
-        token = get_access_token(force_refresh=True)
-        payload = _rtt_request(url, token)
-
-    if isinstance(payload, dict) and payload.get("error") == "Invalid or expired token":
-        token = get_access_token(force_refresh=True)
-        payload = _rtt_request(url, token)
-
-    if isinstance(payload, dict) and payload.get("error"):
-        raise RuntimeError(f"RTT service error: {payload['error']}")
+    payload = rtt_get(url, "service")
 
     service_block = payload.get("service", {}) if isinstance(payload, dict) else {}
     raw_locations = service_block.get("locations", []) if isinstance(service_block, dict) else []
@@ -960,21 +941,8 @@ def with_journey_arrivals(train_list, route):
 
 
 def fetch_stops_from_api():
-    """Fetch the full station list from /data/stops, refreshing the access token once if it's stale."""
-    token = get_access_token()
-    try:
-        payload = _rtt_request(RTT_STOPS_URL, token)
-    except RttTokenExpiredError:
-        token = get_access_token(force_refresh=True)
-        payload = _rtt_request(RTT_STOPS_URL, token)
-
-    if isinstance(payload, dict) and payload.get("error") == "Invalid or expired token":
-        token = get_access_token(force_refresh=True)
-        payload = _rtt_request(RTT_STOPS_URL, token)
-
-    if isinstance(payload, dict) and payload.get("error"):
-        raise RuntimeError(f"RTT stops error: {payload['error']}")
-
+    """Fetch the full station list from /data/stops."""
+    payload = rtt_get(RTT_STOPS_URL, "stops")
     raw_stops = payload.get("stops", []) if isinstance(payload, dict) else []
 
     stops = [
