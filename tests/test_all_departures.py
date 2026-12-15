@@ -46,14 +46,14 @@ class AllDeparturesTests(unittest.TestCase):
                              service(3, 7, ends_here=True, call_type="ADVERTISED_SET_DOWN")])
         self.assertEqual([t["uniqueIdentity"] for t in trains], ["gb-nr:T1:2026-12-15"])
 
-    def test_shows_ten_trains_like_a_route_and_looks_them_all_up(self):
+    def test_shows_ten_trains_like_a_route_and_checks_the_first_five(self):
         services = [service(n, n) for n in range(1, 31)]
         self.assertEqual(len(self.fetch(services, to="MBR")), 10)
         trains = self.fetch(services)
         self.assertEqual(len(trains), 10)
         with patch.object(app, "fetch_calling_points", return_value=[]) as fetch:
             app.with_journey_arrivals(trains, {"from": "HPL", "to": ""})
-        self.assertEqual(fetch.call_count, 10)
+        self.assertEqual(fetch.call_count, 5)
 
     def journeys(self, points, minutes=13):
         trains = self.fetch([service(1, minutes)])

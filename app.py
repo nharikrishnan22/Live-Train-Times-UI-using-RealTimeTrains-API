@@ -775,19 +775,22 @@ def scheduled_service_destination(unique_identity):
     return destination
 
 
-# --- Arrival at the destination, for "Arriving first" ---
-# The board query only knows when trains leave the boarding station, so each
-# train's calling points are looked up for its arrival at the "to" station.
-# Cached so a 60s refresh doesn't re-fetch all 10 trains every time: 85s
+# --- Checking trains one by one, and their arrivals ---
+# The board query doesn't say where a train has got to, so the next few to
+# leave have their calling points looked up, to catch any held up the line or
+# already gone. Cached so a 60s refresh doesn't re-fetch them every time: 85s
 # means every second refresh (about every 2 minutes), well clear of both
 # the first and the third. These lookups are most of what a board costs from
-# RTT's request limits (see REFRESH_SECONDS). Trains held or not
-# recorded leaving still move in the order every refresh - see
-# add_journey_arrivals().
+# RTT's request limits (see REFRESH_SECONDS).
 JOURNEY_CACHE_SECONDS = int(os.getenv("JOURNEY_CACHE_SECONDS", "85"))
 JOURNEY_LOOKUP_WORKERS = 4
-# How many trains a board shows. Each one has its calling points looked up.
+# How many of a board's trains are checked.
+MAX_CHECKED_TRAINS = 5
+# How many trains a board shows. They all come in the one board query.
 BOARD_TRAINS = 10
+# Trains on the board can reach the "to" station well after the last of them
+# leaves, so the arrivals query (fetch_arrival_times) looks this much further.
+ARRIVALS_EXTRA_MINUTES = 360
 _journey_cache = {}
 _journey_cache_lock = threading.Lock()
 
@@ -1011,7 +1014,61 @@ def apply_held_up_the_line(train, info, departs, arrives):
     return max(arrives, now + timedelta(minutes=info["heldRunToArrival"]))
 
 
-def add_journey_arrivals(train_list, from_code, to_code, arriving=False):
+_arrivals_cache = {}
+
+
+def fetch_arrival_times(route):
+    """When each train on a from/to route gets to the "to" station, by
+    uniqueIdentity, from a single RTT query: {"arrival", "arrivalScheduled",
+    "stopsBetween"} as from journey_arrival(), or {"cantAlight": True}. Cached
+    like the per-train lookups."""
+    key = (route["from"], route["to"])
+    now = time.monotonic()
+    with _journey_cache_lock:
+        cached = _arrivals_cache.get(key)
+    if cached and now - cached[0] < JOURNEY_CACHE_SECONDS:
+        return cached[1]
+
+    params = build_rtt_params({"from": route["from"], "to": route["to"], "arrivals": True})
+    params["timeWindow"] = str(int(params["timeWindow"]) + ARRIVALS_EXTRA_MINUTES)
+    services = rtt_get(f"{RTT_BASE_URL}/{RTT_NAMESPACE}/location?{urlencode(params)}", "location").get("services") or []
+
+    times = {}
+    for service in services:
+        identity = (service.get("scheduleMetadata") or {}).get("uniqueIdentity")
+        temporal_data = service.get("temporalData") or {}
+        arrival = temporal_data.get("arrival")
+        if not identity or not isinstance(arrival, dict) or arrival.get("isCancelled"):
+            continue
+        if not call_allows(temporal_data, ALIGHTING_CALL_TYPES):
+            times[identity] = {"cantAlight": True}
+            continue
+        scheduled = parse_datetime(arrival.get("scheduleAdvertised")) or parse_datetime(arrival.get("scheduleInternal"))
+        live = parse_datetime(arrival.get("realtimeActual")) or parse_datetime(arrival.get("realtimeForecast"))
+        if scheduled:
+            times[identity] = {
+                "arrival": (live or scheduled).strftime("%H:%M"),
+                "arrivalScheduled": scheduled.strftime("%H:%M"),
+                "stopsBetween": None,
+            }
+
+    with _journey_cache_lock:
+        _arrivals_cache[key] = (now, times)
+        for stale in [k for k, (at, _) in _arrivals_cache.items() if now - at >= 30 * 60]:
+            del _arrivals_cache[stale]
+    return times
+
+
+def trains_to_check(train_list):
+    """The trains to look up one by one: the first MAX_CHECKED_TRAINS, not
+    counting ones that are cancelled or have arrived, or buses RTT never
+    records."""
+    return [train for train in train_list
+            if train.get("status") not in ("Cancelled", ARRIVED)
+            and not train.get("timetableOnly")][:MAX_CHECKED_TRAINS]
+
+
+def add_journey_arrivals(train_list, from_code, to_code, arriving=False, check=None, arrival_times=None):
     """Adds arrival, arrivalScheduled, stopsBetween, journeyMinutes and
     arrivalSort (a sortable "YYYY-MM-DDTHH:MM" string) to each train, or
     None for each if unknown, plus heldAt and notReportedAt (see
@@ -1021,8 +1078,18 @@ def add_journey_arrivals(train_list, from_code, to_code, arriving=False):
     no use, so both come off the list (in place).
     With no to_code there are no arrivals, but trains that have left or are
     held up are still caught. arriving is for an arrivals board, with
-    from_code the station they're arriving at (see journey_arrival)."""
+    from_code the station they're arriving at (see journey_arrival).
+    check is the trains to look up, if not all of them; the rest go by
+    arrival_times (see fetch_arrival_times), if given."""
+    checked = None if check is None else {id(train) for train in check}
+
     def lookup(train):
+        info = look_up(train) if checked is None or id(train) in checked else None
+        if arrival_times and not (info or {}).get("arrival"):
+            info = {**arrival_times.get(train.get("uniqueIdentity"), {}), **(info or {})}
+        return info
+
+    def look_up(train):
         # Cancelled trains are looked up too, so they leave the board when
         # they can't be boarded or got off at, like any other train.
         # One that has arrived has nothing left to find out.
@@ -1086,12 +1153,27 @@ def add_journey_arrivals(train_list, from_code, to_code, arriving=False):
 
 
 def with_journey_arrivals(train_list, route):
-    """add_journey_arrivals() for a route's board.
+    """add_journey_arrivals() for a route's board, checking only the first
+    few trains. If the arrival times can't be fetched, no train has one,
+    rather than just the few that were checked.
     Kept out of fetch_and_normalize_trains() so the board itself never waits
     on, or fails because of, the extra per-train lookups."""
+    check = trains_to_check(train_list)
     if route.get("arrivals"):
-        return add_journey_arrivals(train_list, route.get("to"), "", arriving=True)
-    return add_journey_arrivals(train_list, route.get("from"), route.get("to"))
+        return add_journey_arrivals(train_list, route.get("to"), "", arriving=True, check=check)
+    arrival_times = None
+    if train_list and route.get("to"):
+        try:
+            arrival_times = fetch_arrival_times(route)
+        except Exception as exc:
+            log.warning("[route %s] arrival times failed: %s", ">".join(board_key(route)), exc)
+    train_list = add_journey_arrivals(train_list, route.get("from"), route.get("to"),
+                                      check=check, arrival_times=arrival_times)
+    if arrival_times is None:
+        for train in train_list:
+            train.update({"arrival": None, "arrivalScheduled": None, "stopsBetween": None,
+                          "journeyMinutes": None, "arrivalSort": None})
+    return train_list
 
 
 def fetch_stops_from_api():
@@ -1255,8 +1337,8 @@ RATE_LIMIT_MESSAGE = "Too many requests"
 REFRESH_ERROR_MESSAGE = "Live departures temporarily unavailable - retrying..."
 NO_TOKEN_MESSAGE = "RTT_TOKEN is not configured."
 # How often each board is fetched again. RTT allows 750 requests an hour in
-# all; a board with 10 trains uses about 360 of them at this rate (60 for
-# the board, 300 for its trains' calling points).
+# all; a board uses up to about 240 of them at this rate (60 for the board,
+# 30 for its arrival times, 150 for checking the first few trains).
 REFRESH_SECONDS = 60
 # How many different routes can be live at once. Every live route costs RTT
 # requests from the one shared token, so this caps the total however many

@@ -268,7 +268,7 @@ function renderTrains(trains, container, isPip = false, errorMessage = null) {
     // a manual route change), which would otherwise silently collapse any
     // calling-points panel the user had open. Re-fetch (cache-first) so it
     // stays open and reflects the freshest calling points.
-    if (!isPip && showStops && expandedCallingPoints.has(trainKey(t))) {
+    if (!isPip && expandedCallingPoints.has(trainKey(t))) {
       openCallingPoints(card, trainKey(t));
     }
   });
@@ -359,18 +359,6 @@ const callingPointGroupTemplate = document.getElementById("calling-point-group-t
 // board refresh while it's expanded) can reuse a recent response.
 const callingPointsCache = new Map();
 const CALLING_POINTS_CACHE_MS = 30_000;
-const STOPS_STORAGE_KEY = "train-tracker-stops";
-// Whether trains can be opened at all (see setShowStops).
-let showStops = readShowStops();
-
-function readShowStops() {
-  try {
-    return localStorage.getItem(STOPS_STORAGE_KEY) === "on";
-  } catch (err) {
-    return false;
-  }
-}
-
 // Which trains (by trainKey) currently have their calling points panel
 // open, so that state survives the board re-rendering on every update.
 const expandedCallingPoints = new Set();
@@ -1581,16 +1569,18 @@ function arrivalClock(t) {
 }
 
 // A train that leaves after `watched` but now gets to the "to" station at
-// least 2 minutes before it (e.g. overtaking a badly delayed train). The
-// list comes from the server in departure order, so "leaves after" is
+// least 2 minutes before it (e.g. overtaking a badly delayed train). Only
+// trains on the board are compared, not ones hidden by the operator filter.
+// The list comes from the server in departure order, so "leaves after" is
 // "later in the list". Returns the one arriving soonest, or null.
 const FASTER_MARGIN_MINUTES = 2;
 function fasterTrainThan(watched, trainList) {
-  if (!watched.arrivalSort) return null;
-  const idx = trainList.indexOf(watched);
+  const onBoard = filterByOperator(trainList);
+  const idx = onBoard.indexOf(watched);
+  if (idx === -1 || !watched.arrivalSort) return null;
   const watchedArr = Date.parse(watched.arrivalSort);
   let best = null;
-  trainList.slice(idx + 1).forEach((other) => {
+  onBoard.slice(idx + 1).forEach((other) => {
     if (!other.arrivalSort || other.status === "Cancelled") return;
     const gain = (watchedArr - Date.parse(other.arrivalSort)) / 60000;
     if (gain < FASTER_MARGIN_MINUTES) return;
@@ -1613,6 +1603,18 @@ function notifySnapshot(t, trainList, overrides = {}) {
     fasterAlerted: faster ? [trainKey(faster)] : [],
     ...overrides,
   };
+}
+
+// Showing another operator's trains can put a faster one on the board: the
+// user has just brought it up, so it isn't news to alert about.
+function rememberFasterTrains() {
+  const trainList = window.TrainTracker.trains || [];
+  trainList.forEach((t) => {
+    const prev = notifyMemory.get(trainKey(t));
+    const faster = prev && fasterTrainThan(t, trainList);
+    if (!faster) return;
+    prev.fasterAlerted = [...new Set([...(prev.fasterAlerted || []), trainKey(faster)])];
+  });
 }
 
 function checkWatchedTrains(trainList) {
@@ -1819,9 +1821,9 @@ const sortToggle = document.getElementById("sort-toggle");
 
 // --- Leaving first / Arriving first ---
 // Also a personal view setting saved per route, like the operator filter.
-// Defaults to "Leaving first". With "Arriving first", trains with no known
-// arrival (cancelled, or the server's lookup failed) go to the bottom in
-// departure order.
+// Defaults to "Leaving first". "Arriving first" reorders the trains on the
+// board; any with no known arrival (cancelled, or RTT didn't say) go to the
+// bottom in departure order.
 const SORT_STORAGE_KEY = "train-tracker-sort-order";
 let sortOrder = "dep";
 
@@ -1871,43 +1873,11 @@ function renderSortToggle() {
   });
 }
 
-// --- Stops on / off ---
-// Whether trains have the arrow that opens their stops. One personal setting
-// for every board, off until it's switched on.
-const stopsSwitch = document.getElementById("stops-switch");
-
-function setShowStops(on) {
-  showStops = on;
-  stopsSwitch.setAttribute("aria-checked", String(on));
-  boardRows.classList.toggle("stops-off", !on);
-  if (on) return;
-  boardRows.querySelectorAll(".card").forEach((card) => {
-    if (expandedCallingPoints.has(card.dataset.id)) {
-      closeCallingPoints(card, card.dataset.id, { animate: true });
-    }
-  });
-  // Any left belong to trains that aren't on screen.
-  expandedCallingPoints.clear();
-  callingPointsRetries.clear();
-}
-
-stopsSwitch.addEventListener("click", () => {
-  setShowStops(!showStops);
-  try {
-    localStorage.setItem(STOPS_STORAGE_KEY, showStops ? "on" : "off");
-  } catch (err) {
-    console.warn("Couldn't save the stops setting:", err);
-  }
-});
-
-setShowStops(showStops);
-
-// The bar holds the order toggle, operator dropdown and stops switch; hide it
-// when none is showing so it doesn't leave an empty gap.
+// The bar holds the order toggle and operator dropdown; hide it when neither
+// is showing so it doesn't leave an empty gap.
 function updateFilterBarVisibility() {
   if (!filterWrap) return;
-  stopsSwitch.classList.toggle("hidden", !(window.TrainTracker.trains || []).length);
-  const anyShown = [sortToggle, operatorFilterEl, stopsSwitch, filterNote]
+  const anyShown = [sortToggle, operatorFilterEl, filterNote]
     .some((el) => el && !el.classList.contains("hidden"));
   filterWrap.classList.toggle("hidden", !anyShown);
 }
@@ -1975,6 +1945,7 @@ function setOperatorMenuOpen(open) {
 // Re-draws everything that depends on the filter after it changes.
 function applyOperatorFilterChange() {
   saveHiddenOperators();
+  rememberFasterTrains();
   renderOperatorFilter();
   renderBoard();
   if (window.__pipRender) window.__pipRender();

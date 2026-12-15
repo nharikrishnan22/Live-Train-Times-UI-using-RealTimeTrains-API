@@ -68,8 +68,7 @@
     <p class="route-error hidden" id="route-error"></p>
   </section>
 
-  <!-- Board controls: order (leaving/arriving first), operator filter, and
-       whether trains can be opened to see their stops.
+  <!-- Board controls: order (leaving/arriving first) and operator filter.
        Hidden while the board is empty; the operator dropdown only shows when
        the board has more than one operator. -->
   <section class="filter-wrap hidden" id="filter-wrap">
@@ -88,10 +87,6 @@
       </button>
       <div class="operator-menu hidden" id="operator-menu"></div>
     </div>
-    <button type="button" class="stops-switch hidden" id="stops-switch" role="switch" aria-checked="false"
-            title="Show or hide each train's stops">
-      Stops<span class="stops-switch-track" aria-hidden="true"></span>
-    </button>
     <p class="filter-note hidden" id="filter-note">
       <span id="filter-note-text"></span>
       <button type="button" id="filter-show-all">Show all</button>

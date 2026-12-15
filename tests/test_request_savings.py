@@ -1,0 +1,122 @@
+"""Keeping RTT requests down: only the first few trains are checked one by one,
+and arrival times come in one query for the whole board."""
+
+import unittest
+from datetime import datetime, timedelta
+from unittest.mock import patch
+
+import app
+
+NOW = datetime(2026, 12, 15, 14, 0)
+ROUTE = {"from": "YRK", "to": "LDS"}
+
+
+def hhmm(minutes):
+    return (NOW + timedelta(minutes=minutes)).strftime("%H:%M")
+
+
+def iso(minutes):
+    return (NOW + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def train(n, minutes, **extra):
+    """A train leaving York `minutes` from now."""
+    return {"id": n, "uniqueIdentity": f"gb-nr:T{n}:2026-12-15", "time": hhmm(minutes), "status": "On time",
+            "expected": "On time", "_scheduled_dt": NOW + timedelta(minutes=minutes), "_delay_minutes": 0, **extra}
+
+
+def arriving(n, minutes, live=None, call_type="ADVERTISED_OPEN", cancelled=False):
+    """How RTT lists train n arriving at Leeds."""
+    return {"scheduleMetadata": {"uniqueIdentity": f"gb-nr:T{n}:2026-12-15"},
+            "temporalData": {"scheduledCallType": call_type, "arrival": {
+                "scheduleAdvertised": iso(minutes), "realtimeForecast": iso(minutes if live is None else live),
+                "isCancelled": cancelled}}}
+
+
+class SavingsTestCase(unittest.TestCase):
+    def setUp(self):
+        self.clear()
+        self.addCleanup(self.clear)
+        clock = patch.object(app, "_board_now", return_value=NOW)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def clear(self):
+        app._journey_cache.clear()
+        app._arrivals_cache.clear()
+
+
+class TrainsToCheckTests(SavingsTestCase):
+    def checked(self, *trains):
+        return [t["id"] for t in app.trains_to_check(list(trains))]
+
+    def test_however_far_away_they_are(self):
+        self.assertEqual(self.checked(train(1, -5), train(2, 10), train(3, 300)), [1, 2, 3])
+
+    def test_no_more_than_five(self):
+        self.assertEqual(self.checked(*[train(n, n) for n in range(1, 21)]), [1, 2, 3, 4, 5])
+
+    def test_skips_trains_with_nothing_to_find_out(self):
+        self.assertEqual(self.checked(train(1, 5, status="Cancelled"), train(2, 6, status=app.ARRIVED),
+                                      train(3, 7, timetableOnly=True), train(4, 8)), [4])
+
+
+class ArrivalTimesTests(SavingsTestCase):
+    def fetch(self, *services):
+        with patch.object(app, "rtt_get", return_value={"services": list(services)}) as rtt:
+            return app.fetch_arrival_times(ROUTE), rtt
+
+    def test_one_query_for_every_train(self):
+        times, rtt = self.fetch(arriving(1, 40, live=45), arriving(2, 60))
+        self.assertEqual(times["gb-nr:T1:2026-12-15"]["arrival"], "14:45")
+        self.assertEqual(times["gb-nr:T1:2026-12-15"]["arrivalScheduled"], "14:40")
+        self.assertEqual(times["gb-nr:T2:2026-12-15"]["arrival"], "15:00")
+        rtt.assert_called_once()
+        self.assertIn("code=LDS", rtt.call_args.args[0])
+        self.assertIn("filterFrom=YRK", rtt.call_args.args[0])
+
+    def test_is_cached(self):
+        self.fetch(arriving(1, 40))
+        _, rtt = self.fetch()
+        rtt.assert_not_called()
+
+    def test_cancelled_arrival_is_left_out(self):
+        self.assertEqual(self.fetch(arriving(1, 40, cancelled=True))[0], {})
+
+    def board(self, trains, *services, points=(), route=ROUTE, error=None):
+        with patch.object(app, "rtt_get", return_value={"services": list(services)}, side_effect=error) as self.rtt, \
+             patch.object(app, "fetch_calling_points", return_value=list(points)) as self.lookup:
+            return app.with_journey_arrivals(trains, route)
+
+    def test_unchecked_trains_get_an_arrival(self):
+        results = self.board([train(n, 50 + n) for n in range(1, 7)], arriving(6, 90, live=95))
+        self.assertEqual(results[5]["arrivalSort"], "2026-12-15T15:35")
+        self.assertEqual(self.lookup.call_count, 5)
+
+    def test_train_you_cant_get_off_comes_off_the_board(self):
+        trains = self.board([train(1, 60), train(2, 70)],
+                            arriving(1, 90, call_type="ADVERTISED_PICK_UP"), arriving(2, 95))
+        self.assertEqual([t["uniqueIdentity"] for t in trains], ["gb-nr:T2:2026-12-15"])
+
+    def test_no_arrivals_at_all_if_the_query_fails(self):
+        # Otherwise the few that were checked would sort ahead of the rest.
+        points = [{"station": "York", "time": hhmm(5), "liveTime": hhmm(5), "isCurrent": True, "status": "future"},
+                  {"station": "Leeds", "time": hhmm(30), "liveTime": hhmm(30), "isToStation": True,
+                   "arrivalTime": hhmm(30), "status": "future"}]
+        [result] = self.board([train(1, 5)], points=points, error=RuntimeError("down"))
+        self.assertIsNone(result["arrivalSort"])
+        app._journey_cache.clear()
+        [result] = self.board([train(1, 5)], points=points)
+        self.assertEqual(result["arrivalSort"], "2026-12-15T14:30")
+
+    def test_not_fetched_without_a_journey_or_trains(self):
+        self.board([train(1, 60)], route={"from": "YRK", "to": ""})
+        self.rtt.assert_not_called()
+        self.board([train(1, 60)], route={**ROUTE, "arrivals": True})
+        self.rtt.assert_not_called()
+        self.board([])
+        self.rtt.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
