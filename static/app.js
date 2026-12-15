@@ -1226,7 +1226,8 @@ const ROUTE_STORAGE_KEY = "train-tracker-route";
 function savedRoute() {
   try {
     const parsed = JSON.parse(localStorage.getItem(ROUTE_STORAGE_KEY) || "null");
-    return parsed && parsed.from && parsed.to ? parsed : null;
+    // "to" is blank for every departure from a station.
+    return parsed && parsed.from ? parsed : null;
   } catch (err) {
     return null;
   }
@@ -2186,8 +2187,13 @@ routeForm.addEventListener("submit", (e) => {
   const fromCode = fromField.codeInput.value;
   const toCode = toField.codeInput.value;
 
-  if (!fromCode || !toCode) {
-    routeError.textContent = "Pick a station from the suggestions for both From and To.";
+  // To can be left blank, for every departure from the From station - but
+  // something typed there and not picked is a mistake, not a blank.
+  const toUnpicked = !toCode && toField.input.value.trim();
+  if (!fromCode || toUnpicked) {
+    routeError.textContent = toUnpicked
+      ? "Pick a To station from the suggestions, or clear it to see all departures."
+      : "Pick a From station from the suggestions.";
     routeError.classList.remove("hidden");
     return;
   }
@@ -2201,7 +2207,7 @@ routeForm.addEventListener("submit", (e) => {
     from: fromCode,
     to: toCode,
     fromDescription: fromField.input.value,
-    toDescription: toField.input.value,
+    toDescription: toCode ? toField.input.value : "",
   });
   window.TrainTracker.pendingRoute = { from: fromCode, to: toCode };
   refreshViews();
@@ -2239,7 +2245,7 @@ socket.on("route_updated", (route) => {
 
   const fromDesc = route.from_description || route.from;
   const toDesc = route.to_description || route.to;
-  routeSubtitle.textContent = `${fromDesc} → ${toDesc}`;
+  routeSubtitle.textContent = route.to ? `${fromDesc} → ${toDesc}` : `All departures from ${fromDesc}`;
   window.TrainTracker.currentRoute = {
     from: route.from,
     to: route.to,
@@ -2255,8 +2261,8 @@ socket.on("route_updated", (route) => {
     if (route.from) fromField.codeInput.value = route.from;
   }
   if (document.activeElement !== toField.input) {
-    if (route.to_description) toField.input.value = route.to_description;
-    if (route.to) toField.codeInput.value = route.to;
+    if (route.to_description || !route.to) toField.input.value = route.to_description || "";
+    toField.codeInput.value = route.to || "";
   }
 });
 

@@ -249,6 +249,11 @@ body {
   transition: border-color 0.15s ease;
 }
 
+.route-field input[type="text"]::placeholder {
+  color: var(--text-dim);
+  opacity: 0.7;
+}
+
 .route-field input[type="text"]:focus {
   border-color: var(--mint);
 }

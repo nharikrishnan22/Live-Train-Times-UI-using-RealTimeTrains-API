@@ -110,10 +110,25 @@ class RouteBoardTests(unittest.TestCase):
     def test_bad_routes_are_refused(self):
         client = self.connect({"from": "YRK", "to": "LDS"})
         client.get_received()
-        for bad in ({"from": "YRK"}, {"from": "YRK", "to": "YRK"}, {"from": "YRK", "to": "ZZZ"}, "nonsense"):
+        for bad in ({"to": "YRK"}, {"from": "YRK", "to": "YRK"}, {"from": "YRK", "to": "ZZZ"}, "nonsense"):
             client.emit("set_route", bad)
             self.assertEqual(len(events(client, "route_error")), 1, bad)
         client.disconnect()
+
+    def test_blank_to_shows_every_departure(self):
+        # Asked for, and remembered by the browser from last time.
+        client = self.connect({"from": "YRK", "to": "LDS"})
+        client.get_received()
+        client.emit("set_route", {"from": "YRK", "to": ""})
+        received = client.get_received()
+        [route] = [m["args"][0] for m in received if m["name"] == "route_updated"]
+        self.assertEqual(route, {"from": "YRK", "to": "", "from_description": "York", "to_description": None})
+        [update] = [m["args"][0] for m in received if m["name"] == "train_update"]
+        self.assertEqual(update["route"], {"from": "YRK", "to": ""})
+        back = self.connect({"from": "YRK", "to": ""})
+        self.assertEqual(events(back, "route_updated")[0]["to"], "")
+        self.assertEqual(self.fetches, [("YRK", "LDS"), ("YRK", "")])
+        client.disconnect(), back.disconnect()
 
     def test_number_of_live_routes_is_capped(self):
         with patch.object(app, "MAX_ACTIVE_ROUTES", 1):
