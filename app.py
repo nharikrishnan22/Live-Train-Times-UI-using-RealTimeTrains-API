@@ -59,7 +59,21 @@ APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
 IS_PRODUCTION = APP_ENV == "production"
 DEV_SECRET_KEY = "train-tracker-dev-secret"
 
-app = Flask(__name__)
+# How long browsers may reuse an operator logo without asking the server
+# again. Logos hardly ever change. app.js and style.css keep Flask's default
+# (check with the server each time) because they change with every deploy
+# under the same URL, and a long cache would leave visitors on old code.
+LOGO_MAX_AGE_SECONDS = 24 * 60 * 60
+
+
+class TrainTrackerFlask(Flask):
+    def get_send_file_max_age(self, filename):
+        if filename and filename.replace("\\", "/").startswith("operators/"):
+            return LOGO_MAX_AGE_SECONDS
+        return super().get_send_file_max_age(filename)
+
+
+app = TrainTrackerFlask(__name__)
 app.config["SECRET_KEY"] = os.getenv("SECRET_KEY", DEV_SECRET_KEY)
 # Behind a hosting platform's HTTPS proxy, take the visitor's address and
 # scheme from its X-Forwarded-* headers - for the per-visitor request limits
