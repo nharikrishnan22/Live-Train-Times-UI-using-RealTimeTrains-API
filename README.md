@@ -1,5 +1,7 @@
 # Train Tracker
 
+![Live departures from London Kings Cross](screenshots/board.png)
+
 A live departures and arrivals board for UK trains. Users can see which train gets there soonest. Tap the bell on a train to get desktop alerts when it's delayed or changes platform, or when a faster train turns up. Open the
 mini player to keep your trains floating above your other windows.
 
