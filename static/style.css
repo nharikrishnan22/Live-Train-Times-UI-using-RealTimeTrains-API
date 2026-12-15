@@ -1042,6 +1042,52 @@ body {
   border-top: 1px dashed var(--border);
 }
 
+/* While sliding open or shut (see slidePanel in app.js). */
+.calling-points-wrap.sliding {
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+/* Placeholder stops while the real ones load, shaped like them: a grey
+   track with a dot per stop, and shimmering bars for the time and name. */
+.calling-points-loading::before {
+  content: "";
+  position: absolute;
+  left: 20px;
+  top: 24px;
+  bottom: 24px;
+  width: 2px;
+  background: #d9d8e6;
+}
+
+.calling-point-skeleton {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 0 14px 50px;
+}
+
+.calling-point-skeleton::before {
+  content: "";
+  position: absolute;
+  left: 16px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #d9d8e6;
+}
+
+.skeleton-stop-time {
+  flex-shrink: 0;
+  width: 52px;
+  height: 20px;
+}
+
+.skeleton-stop-name {
+  height: 13px;
+}
+
 .calling-points-status {
   margin: 0 0 8px;
   font-size: 12px;

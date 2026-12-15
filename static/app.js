@@ -848,6 +848,7 @@ function applyProgressLineColor(listEl, points, startIdx, atPlatform = false, la
 
 function renderCallingPointsList(listEl, points, trainKeyStr = "") {
   listEl.innerHTML = "";
+  listEl.classList.remove("calling-points-loading");
   if (!points || points.length === 0) {
     const empty = document.createElement("li");
     empty.className = "calling-points-empty";
@@ -953,9 +954,7 @@ function showCallingPointsRetry(key) {
   if (!retry || !retry.showStatus || !card) return;
   const statusEl = card.querySelector(".calling-points-status");
   const secondsLeft = Math.max(0, Math.ceil((retry.at - performance.now()) / 1000));
-  const text = retryMessage(secondsLeft);
-  if (statusEl.textContent !== text) statusEl.textContent = text;
-  statusEl.classList.remove("hidden");
+  showPanelStatus(statusEl, retryMessage(secondsLeft));
 }
 
 function tickCallingPointsRetries() {
@@ -984,28 +983,114 @@ function startCallingPointsRetry(key, retryAfter, showStatus) {
   }
 }
 
-async function openCallingPoints(card, key) {
+// --- Opening and closing a panel ---
+// A tap slides the panel open (or shut); the board's own re-renders, every
+// update, put it back as it was without moving. While the stops load the
+// panel shows grey placeholder stops shaped like the real ones, and grows
+// to fit them when they arrive. Skipped for anyone who has turned off
+// animations in their system settings.
+const PANEL_SLIDE_MS = 260;
+const SKELETON_STOP_WIDTHS = ["58%", "44%", "52%"];
+
+// Stops arriving this soon after a tap slide straight in, rather than
+// flashing the placeholder stops up for a split second first.
+const QUICK_STOPS_MS = 120;
+// The slide running on each panel, so a new one can take over from it.
+const panelSlides = new WeakMap();
+
+// Ends a panel's slide where it is. Measure its height first: until this
+// runs, offsetHeight is the height part way through the slide.
+function stopPanelSlide(wrap) {
+  const running = panelSlides.get(wrap);
+  if (running) running.cancel();
+}
+
+function slidePanel(wrap, from, to) {
+  stopPanelSlide(wrap);
+  if (!wrap.animate || matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    return Promise.resolve();
+  }
+  wrap.classList.add("sliding");
+  // From nothing, the dashed line and its spacing come in with the height.
+  const edge = (h) => (h === 0 ? { marginTop: "0px", paddingTop: "0px", borderTopWidth: "0px" } : {});
+  const anim = wrap.animate(
+    [{ height: `${from}px`, ...edge(from) }, { height: `${to}px`, ...edge(to) }],
+    { duration: PANEL_SLIDE_MS, easing: "cubic-bezier(0.2, 0, 0, 1)" },
+  );
+  panelSlides.set(wrap, anim);
+  return anim.finished.catch(() => {}).then(() => {
+    // Only the latest slide unclips the panel: one that was taken over
+    // finishing early must not let the newer one spill out of the card.
+    if (panelSlides.get(wrap) !== anim) return;
+    panelSlides.delete(wrap);
+    wrap.classList.remove("sliding");
+  });
+}
+
+// Fills a panel by calling fill(), sliding its height from what it is now
+// (0 if it was shut, part way if it's still sliding) to what the new
+// contents need.
+function changePanel(wrap, fill, animate) {
+  const from = wrap.classList.contains("hidden") ? 0 : wrap.offsetHeight;
+  stopPanelSlide(wrap);
+  wrap.classList.remove("hidden");
+  fill();
+  return animate ? slidePanel(wrap, from, wrap.offsetHeight) : Promise.resolve();
+}
+
+function renderCallingPointsSkeleton(listEl, statusEl) {
+  // Screen readers still hear that the stops are loading.
+  statusEl.textContent = "Loading calling points…";
+  statusEl.classList.remove("hidden");
+  statusEl.classList.add("visually-hidden");
+  listEl.innerHTML = "";
+  listEl.classList.add("calling-points-loading");
+  SKELETON_STOP_WIDTHS.forEach((width) => {
+    const li = document.createElement("li");
+    li.className = "calling-point-skeleton";
+    li.setAttribute("aria-hidden", "true");
+    li.innerHTML = `<span class="skeleton skeleton-stop-time"></span><span class="skeleton skeleton-stop-name"></span>`;
+    li.querySelector(".skeleton-stop-name").style.width = width;
+    listEl.appendChild(li);
+  });
+}
+
+// A status line the user should see (an error or a countdown), not just
+// screen readers.
+function showPanelStatus(statusEl, text) {
+  if (text != null && statusEl.textContent !== text) statusEl.textContent = text;
+  statusEl.classList.remove("hidden", "visually-hidden");
+}
+
+function hidePanelStatus(statusEl) {
+  statusEl.classList.add("hidden");
+  statusEl.classList.remove("visually-hidden");
+}
+
+async function openCallingPoints(card, key, { animate = false } = {}) {
   const wrap = card.querySelector(".calling-points-wrap");
   const statusEl = card.querySelector(".calling-points-status");
   const listEl = card.querySelector(".calling-points");
   const toggle = card.querySelector(".calling-points-toggle");
   const { uniqueIdentity } = card.dataset;
 
-  wrap.classList.remove("hidden");
   if (toggle) toggle.setAttribute("aria-expanded", "true");
   expandedCallingPoints.add(key);
 
   if (!uniqueIdentity) {
-    statusEl.textContent = "Calling points aren't available for this train.";
-    statusEl.classList.remove("hidden");
-    listEl.innerHTML = "";
+    changePanel(wrap, () => {
+      listEl.innerHTML = "";
+      showPanelStatus(statusEl, "Calling points aren't available for this train.");
+    }, animate);
     return;
   }
 
   const fresh = cachedCallingPoints(uniqueIdentity);
   if (fresh) {
-    statusEl.classList.add("hidden");
-    renderCallingPointsList(listEl, fresh, key);
+    changePanel(wrap, () => {
+      hidePanelStatus(statusEl);
+      renderCallingPointsList(listEl, fresh, key);
+    }, animate);
     return;
   }
 
@@ -1018,36 +1103,59 @@ async function openCallingPoints(card, key) {
   // Still waiting out a 429: keep counting down (or keep the older stops)
   // rather than asking again every time the board re-renders.
   if (callingPointsRetries.has(key)) {
-    listEl.innerHTML = "";
-    if (stale) {
-      statusEl.classList.add("hidden");
-      renderCallingPointsList(listEl, stale, key);
-    }
-    showCallingPointsRetry(key);
+    changePanel(wrap, () => {
+      listEl.innerHTML = "";
+      if (stale) {
+        hidePanelStatus(statusEl);
+        renderCallingPointsList(listEl, stale, key);
+      }
+      showCallingPointsRetry(key);
+    }, animate);
     return;
   }
 
+  const loading = loadCallingPoints(uniqueIdentity);
+  let placeholdersShown = null;
   if (stale) {
-    statusEl.classList.add("hidden");
-    renderCallingPointsList(listEl, stale, key);
+    changePanel(wrap, () => {
+      hidePanelStatus(statusEl);
+      renderCallingPointsList(listEl, stale, key);
+    }, animate);
   } else {
-    statusEl.textContent = "Loading calling points…";
-    statusEl.classList.remove("hidden");
-    listEl.innerHTML = "";
+    // After a tap, give a quick answer a moment to arrive and slide
+    // straight to it; otherwise show placeholder stops while it loads.
+    const quick = animate && await Promise.race([
+      loading.then(() => true, () => false),
+      new Promise((resolve) => setTimeout(() => resolve(false), QUICK_STOPS_MS)),
+    ]);
+    if (!quick && expandedCallingPoints.has(key)) {
+      const liveCard = liveCallingPointsCard(key) || card;
+      placeholdersShown = changePanel(liveCard.querySelector(".calling-points-wrap"),
+        () => renderCallingPointsSkeleton(liveCard.querySelector(".calling-points"),
+          liveCard.querySelector(".calling-points-status")), animate);
+    }
   }
 
   try {
-    const points = await loadCallingPoints(uniqueIdentity);
+    const points = await loading;
+    // Let the placeholders finish sliding open before the real stops
+    // replace them, so they're never just a flicker.
+    await placeholdersShown;
     // The user may have closed the panel while this was loading.
     if (!expandedCallingPoints.has(key)) return;
     // The card may have re-rendered (and this exact node been replaced)
     // while the fetch was in flight - re-look-up the live elements by id
     // rather than trusting the closed-over references are still attached.
     const liveCard = boardRows.querySelector(`.card[data-id="${CSS.escape(key)}"]`);
+    const liveWrap = liveCard ? liveCard.querySelector(".calling-points-wrap") : wrap;
     const liveList = liveCard ? liveCard.querySelector(".calling-points") : listEl;
     const liveStatus = liveCard ? liveCard.querySelector(".calling-points-status") : statusEl;
-    liveStatus.classList.add("hidden");
-    renderCallingPointsList(liveList, points, key);
+    // Grow from the placeholder stops to the real ones; a quiet refresh of
+    // stops already on screen just updates them.
+    changePanel(liveWrap, () => {
+      hidePanelStatus(liveStatus);
+      renderCallingPointsList(liveList, points, key);
+    }, !stale);
   } catch (err) {
     // Rate limited: count down to the Retry-After, then load again by itself.
     if (err.retryAfter && expandedCallingPoints.has(key)) {
@@ -1057,18 +1165,30 @@ async function openCallingPoints(card, key) {
     // A failed background refresh leaves the last known stops in place
     // rather than swapping them for an error.
     if (stale) return;
-    statusEl.textContent = err.message || "Couldn't load calling points.";
-    statusEl.classList.remove("hidden");
+    const liveCard = liveCallingPointsCard(key);
+    const liveList = liveCard ? liveCard.querySelector(".calling-points") : listEl;
+    liveList.innerHTML = "";
+    liveList.classList.remove("calling-points-loading");
+    showPanelStatus(liveCard ? liveCard.querySelector(".calling-points-status") : statusEl,
+      err.message || "Couldn't load calling points.");
   }
 }
 
-function closeCallingPoints(card, key) {
+function closeCallingPoints(card, key, { animate = false } = {}) {
   const wrap = card.querySelector(".calling-points-wrap");
   const toggle = card.querySelector(".calling-points-toggle");
-  wrap.classList.add("hidden");
   if (toggle) toggle.setAttribute("aria-expanded", "false");
   expandedCallingPoints.delete(key);
   callingPointsRetries.delete(key);
+  const shut = () => {
+    // Opened again while it was closing: leave it open.
+    if (!expandedCallingPoints.has(key)) wrap.classList.add("hidden");
+  };
+  if (animate && !wrap.classList.contains("hidden")) {
+    slidePanel(wrap, wrap.offsetHeight, 0).then(shut);
+  } else {
+    shut();
+  }
 }
 
 // Delegated so it keeps working as rows re-render every update
@@ -1079,9 +1199,9 @@ boardRows.addEventListener("click", (e) => {
   if (!card) return;
   const key = card.dataset.id;
   if (expandedCallingPoints.has(key)) {
-    closeCallingPoints(card, key);
+    closeCallingPoints(card, key, { animate: true });
   } else {
-    openCallingPoints(card, key);
+    openCallingPoints(card, key, { animate: true });
   }
 });
 
