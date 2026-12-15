@@ -268,7 +268,7 @@ function renderTrains(trains, container, isPip = false, errorMessage = null) {
     // a manual route change), which would otherwise silently collapse any
     // calling-points panel the user had open. Re-fetch (cache-first) so it
     // stays open and reflects the freshest calling points.
-    if (!isPip && expandedCallingPoints.has(trainKey(t))) {
+    if (!isPip && showStops && expandedCallingPoints.has(trainKey(t))) {
       openCallingPoints(card, trainKey(t));
     }
   });
@@ -359,6 +359,18 @@ const callingPointGroupTemplate = document.getElementById("calling-point-group-t
 // board refresh while it's expanded) can reuse a recent response.
 const callingPointsCache = new Map();
 const CALLING_POINTS_CACHE_MS = 30_000;
+const STOPS_STORAGE_KEY = "train-tracker-stops";
+// Whether trains can be opened at all (see setShowStops).
+let showStops = readShowStops();
+
+function readShowStops() {
+  try {
+    return localStorage.getItem(STOPS_STORAGE_KEY) !== "off";
+  } catch (err) {
+    return true;
+  }
+}
+
 // Which trains (by trainKey) currently have their calling points panel
 // open, so that state survives the board re-rendering on every update.
 const expandedCallingPoints = new Set();
@@ -890,7 +902,7 @@ function renderCallingPointsList(listEl, points, trainKeyStr = "") {
   if (!points || points.length === 0) {
     const empty = document.createElement("li");
     empty.className = "calling-points-empty";
-    empty.textContent = "No calling point detail available for this service.";
+    empty.textContent = "No stops available for this train.";
     listEl.appendChild(empty);
     return;
   }
@@ -963,7 +975,7 @@ async function loadCallingPoints(uniqueIdentity) {
     const res = await fetch(`/api/calling-points/${encodeURIComponent(uniqueIdentity)}?${query}`);
     const data = await res.json();
     if (!res.ok) {
-      const err = new Error((data && data.error) || "Couldn't load calling points.");
+      const err = new Error((data && data.error) || "Couldn't load stops.");
       if (res.status === 429) {
         const header = Number(res.headers.get("Retry-After"));
         err.retryAfter = header > 0 ? header : Number(data && data.retryAfter) || 5;
@@ -1081,7 +1093,7 @@ function changePanel(wrap, fill, animate) {
 
 function renderCallingPointsSkeleton(listEl, statusEl) {
   // Screen readers still hear that the stops are loading.
-  statusEl.textContent = "Loading calling points…";
+  statusEl.textContent = "Loading stops…";
   statusEl.classList.remove("hidden");
   statusEl.classList.add("visually-hidden");
   listEl.innerHTML = "";
@@ -1121,7 +1133,7 @@ async function openCallingPoints(card, key, { animate = false } = {}) {
   if (!uniqueIdentity) {
     changePanel(wrap, () => {
       listEl.innerHTML = "";
-      showPanelStatus(statusEl, "Calling points aren't available for this train.");
+      showPanelStatus(statusEl, "Stops aren't available for this train.");
     }, animate);
     return;
   }
@@ -1211,7 +1223,7 @@ async function openCallingPoints(card, key, { animate = false } = {}) {
     liveList.innerHTML = "";
     liveList.classList.remove("calling-points-loading");
     showPanelStatus(liveCard ? liveCard.querySelector(".calling-points-status") : statusEl,
-      err.message || "Couldn't load calling points.");
+      err.message || "Couldn't load stops.");
   }
 }
 
@@ -1859,11 +1871,43 @@ function renderSortToggle() {
   });
 }
 
-// The bar holds the order toggle and the operator dropdown; hide it when
-// neither is showing so it doesn't leave an empty gap.
+// --- Stops on / off ---
+// Whether trains have the arrow that opens their stops. One personal setting
+// for every board, on unless it's been switched off.
+const stopsSwitch = document.getElementById("stops-switch");
+
+function setShowStops(on) {
+  showStops = on;
+  stopsSwitch.setAttribute("aria-checked", String(on));
+  boardRows.classList.toggle("stops-off", !on);
+  if (on) return;
+  boardRows.querySelectorAll(".card").forEach((card) => {
+    if (expandedCallingPoints.has(card.dataset.id)) {
+      closeCallingPoints(card, card.dataset.id, { animate: true });
+    }
+  });
+  // Any left belong to trains that aren't on screen.
+  expandedCallingPoints.clear();
+  callingPointsRetries.clear();
+}
+
+stopsSwitch.addEventListener("click", () => {
+  setShowStops(!showStops);
+  try {
+    localStorage.setItem(STOPS_STORAGE_KEY, showStops ? "on" : "off");
+  } catch (err) {
+    console.warn("Couldn't save the stops setting:", err);
+  }
+});
+
+setShowStops(showStops);
+
+// The bar holds the order toggle, operator dropdown and stops switch; hide it
+// when none is showing so it doesn't leave an empty gap.
 function updateFilterBarVisibility() {
   if (!filterWrap) return;
-  const anyShown = [sortToggle, operatorFilterEl, filterNote]
+  stopsSwitch.classList.toggle("hidden", !(window.TrainTracker.trains || []).length);
+  const anyShown = [sortToggle, operatorFilterEl, stopsSwitch, filterNote]
     .some((el) => el && !el.classList.contains("hidden"));
   filterWrap.classList.toggle("hidden", !anyShown);
 }

@@ -1687,7 +1687,7 @@ def api_calling_points(unique_identity):
         return response, 429
     except Exception as exc:
         log.warning("[calling-points] %s failed: %s", unique_identity, exc)
-        return jsonify({"error": "Couldn't load calling points for this train."}), 502
+        return jsonify({"error": "Couldn't load this train's stops."}), 502
     return jsonify({"points": points})
 
 

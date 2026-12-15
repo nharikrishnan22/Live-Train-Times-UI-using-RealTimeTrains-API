@@ -68,7 +68,8 @@
     <p class="route-error hidden" id="route-error"></p>
   </section>
 
-  <!-- Board controls: order (leaving/arriving first) and operator filter.
+  <!-- Board controls: order (leaving/arriving first), operator filter, and
+       whether trains can be opened to see their stops.
        Hidden while the board is empty; the operator dropdown only shows when
        the board has more than one operator. -->
   <section class="filter-wrap hidden" id="filter-wrap">
@@ -87,6 +88,10 @@
       </button>
       <div class="operator-menu hidden" id="operator-menu"></div>
     </div>
+    <button type="button" class="stops-switch hidden" id="stops-switch" role="switch" aria-checked="true"
+            title="Show or hide each train's stops">
+      Stops<span class="stops-switch-track" aria-hidden="true"></span>
+    </button>
     <p class="filter-note hidden" id="filter-note">
       <span id="filter-note-text"></span>
       <button type="button" id="filter-show-all">Show all</button>
@@ -139,7 +144,7 @@
                 <path d="M9.5 19a2.5 2.5 0 0 0 5 0" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
               </svg>
             </button>
-            <button type="button" class="calling-points-toggle" aria-expanded="false" title="Show calling points">
+            <button type="button" class="calling-points-toggle" aria-expanded="false" title="Show stops">
               <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
                 <path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
               </svg>

@@ -1078,6 +1078,65 @@ body {
   transform: rotate(180deg);
 }
 
+/* ---- Stops switch ---- */
+.stops-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 12px 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--navy);
+  cursor: pointer;
+}
+
+.stops-switch:hover {
+  border-color: var(--mint);
+}
+
+.stops-switch:focus-visible {
+  outline: 2px solid var(--mint);
+  outline-offset: 2px;
+}
+
+.stops-switch-track {
+  position: relative;
+  width: 34px;
+  height: 20px;
+  border-radius: 999px;
+  background: #b9b6cc;
+  transition: background 0.15s ease;
+}
+
+.stops-switch-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.15s ease;
+}
+
+.stops-switch[aria-checked="true"] .stops-switch-track {
+  background: var(--mint);
+}
+
+.stops-switch[aria-checked="true"] .stops-switch-track::after {
+  transform: translateX(14px);
+}
+
+.stops-off .calling-points-toggle {
+  display: none;
+}
+
 .calling-points-wrap {
   margin-top: 12px;
   padding-top: 12px;

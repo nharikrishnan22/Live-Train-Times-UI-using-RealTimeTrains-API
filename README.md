@@ -5,7 +5,7 @@ mini player to keep your trains floating above your other windows.
 
 ![The mini player floating above other windows](screenshots/pip.png)
 
-![A train card with its calling points expanded](screenshots/card.png)
+![A train card with its stops expanded](screenshots/card.png)
 
 ## Technologies
 
@@ -21,7 +21,7 @@ mini player to keep your trains floating above your other windows.
 *   **Arrivals:** Switch to *Arrivals* to see trains due at a station, from anywhere or from one station you pick.
 *   **Recent Searches:** Click into *From* to go back to one of your last three journeys or last three stations, or into *Arriving at* for your last three arrivals stations.
 *   **All Departures:** Leave *To* blank to see every departure from a station, wherever they're going.
-*   **Calling Points:** Users can click to expand a train card and view full, stop-by-stop calling points with predicted arrival times.
+*   **Stops:** Click to expand a train card and see every stop with predicted arrival times, or turn the *Stops* switch off to hide them.
 *   **Sort Order:** Order the board by *Leaving first* (the default) or *Arriving first* (when a *To* station is set).
 *   **Operator Filter:** When more than one Train Operating Company (TOC) operates on the route, pick which operators' trains to show.
 *   **Desktop Notifications:** Watch a train to get desktop alerts when it is delayed, cancelled or back on time, when its platform is announced, confirmed or changed, when it is at the platform, and when a faster train to your destination comes along.
@@ -96,7 +96,7 @@ of every other request, fetching a new one when it expires. It calls:
 | Endpoint | Used for |
 | --- | --- |
 | `GET /gb-nr/location` | The departure board, with query parameters such as `code` and `timeWindow` |
-| `GET /rtt/service` | A train's full calling points, looked up by its `uniqueIdentity` |
+| `GET /rtt/service` | All of a train's stops, looked up by its `uniqueIdentity` |
 | `GET /data/stops` | The station list behind the From and To boxes |
 
 The backend converts each RTT service entry into the payload the board
@@ -105,7 +105,7 @@ uses. The main fields are:
 - `destination`, `time` (scheduled departure), `expected`, `status`
 - `platform`, `platformEstimated` (whether the platform is still only planned), `atPlatform`
 - `operatorCode`, `operatorName`
-- `uniqueIdentity`, the key used to fetch calling points
+- `uniqueIdentity`, the key used to fetch a train's stops
 - `arrival`, `arrivalScheduled`, `journeyMinutes`, `stopsBetween`, when the
   train's arrival at your To station is known
 
