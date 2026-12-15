@@ -22,6 +22,7 @@ class RateLimitTests(unittest.TestCase):
     def setUp(self):
         app._rate_limited_until = 0.0
         app._rate_limit_total = 0
+        app._service_cache.clear()
 
     tearDown = setUp
 

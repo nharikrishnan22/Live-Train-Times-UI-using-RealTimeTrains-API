@@ -671,6 +671,37 @@ def mark_passed_without_report(points):
     return points
 
 
+# RTT's /rtt/service answer for each train, kept briefly so the board's
+# arrival lookups and every viewer's calling-points panel share one request
+# instead of each asking RTT again. The raw answer is kept, not the worked-out
+# stops: those depend on the time now (passed, held), so they're worked out
+# afresh from it on every use.
+SERVICE_CACHE_SECONDS = int(os.getenv("SERVICE_CACHE_SECONDS", "30"))
+_service_cache = {}
+_service_cache_lock = threading.Lock()
+
+
+def fetch_service(unique_identity):
+    """RTT's /rtt/service answer for one service, from the cache when it's
+    under SERVICE_CACHE_SECONDS old. Failures aren't cached."""
+    now = time.monotonic()
+    with _service_cache_lock:
+        cached = _service_cache.get(unique_identity)
+    if cached and now - cached[0] < SERVICE_CACHE_SECONDS:
+        return cached[1]
+
+    url = f"{RTT_BASE_URL}/rtt/service?{urlencode({'uniqueIdentity': unique_identity}, safe=':')}"
+    payload = rtt_get(url, "service")
+    fetched = time.monotonic()
+    with _service_cache_lock:
+        _service_cache[unique_identity] = (fetched, payload)
+        # Drop the ones too old to use, so the cache doesn't grow.
+        for stale in [k for k, (at, _) in _service_cache.items()
+                      if fetched - at >= SERVICE_CACHE_SECONDS]:
+            del _service_cache[stale]
+    return payload
+
+
 def fetch_calling_points(unique_identity, current_short_codes=None, to_short_codes=None,
                          timetable_only=False):
     """Fetch the full stop-by-stop calling points for one service from
@@ -682,8 +713,7 @@ def fetch_calling_points(unique_identity, current_short_codes=None, to_short_cod
     normalize_service_to_train): RTT never records it anywhere, so it
     isn't treated as held - its stops keep their timetabled times and each
     is marked timetableOnly for the panel to draw plainly."""
-    url = f"{RTT_BASE_URL}/rtt/service?{urlencode({'uniqueIdentity': unique_identity}, safe=':')}"
-    payload = rtt_get(url, "service")
+    payload = fetch_service(unique_identity)
 
     service_block = payload.get("service", {}) if isinstance(payload, dict) else {}
     raw_locations = service_block.get("locations", []) if isinstance(service_block, dict) else []

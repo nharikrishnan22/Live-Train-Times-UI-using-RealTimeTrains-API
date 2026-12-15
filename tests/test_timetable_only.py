@@ -84,6 +84,10 @@ class BoardTests(unittest.TestCase):
 
 
 class CallingPointTests(unittest.TestCase):
+    def setUp(self):
+        app._service_cache.clear()
+        self.addCleanup(app._service_cache.clear)
+
     def fetch(self, timetable_only):
         with patch.object(app, "datetime", FixedDatetime), \
                 patch.object(app, "rtt_get", return_value={"service": {"locations": BUS_STOPS}}):
