@@ -69,6 +69,16 @@ class AllDeparturesTests(unittest.TestCase):
         self.assertEqual([t["status"] for t in trains].count("Cancelled"), 3)
         self.assertEqual([t["id"] for t in trains], list(range(1, 13)))
 
+    def test_only_the_last_five_past_cancelled_trains(self):
+        services = [service(n, n - 10) for n in range(1, 31)]  # T1 to T9 are past
+        for past in services[:8]:
+            past["temporalData"]["departure"]["isCancelled"] = True
+        with patch.object(app, "scheduled_service_destination", return_value="Leeds") as lookup:
+            trains = self.fetch(services)
+        # T9 wasn't cancelled: not recorded leaving, so it's one of the ten.
+        self.assertEqual([t["uniqueIdentity"].split(":")[1] for t in trains], [f"T{n}" for n in range(4, 19)])
+        self.assertEqual(lookup.call_count, 5)
+
     def journeys(self, points, minutes=13):
         trains = self.fetch([service(1, minutes)])
         with patch.object(app, "fetch_calling_points", return_value=points):

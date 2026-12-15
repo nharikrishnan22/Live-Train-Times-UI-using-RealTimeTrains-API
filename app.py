@@ -127,6 +127,8 @@ HELD_GRACE_MINUTES = 2
 # turning up late for it can see what happened. RTT_LOOKBACK_MINUTES has to
 # reach back this far for RTT to still list it.
 CANCELLED_KEEP_MINUTES = 30
+# Only this many of them are shown, the latest ones.
+MAX_PAST_CANCELLED = 5
 # How long a train stays on an arrivals board after arriving, so someone
 # meeting it can see that it's in and where.
 ARRIVED_KEEP_MINUTES = 3
@@ -790,7 +792,8 @@ JOURNEY_CACHE_SECONDS = int(os.getenv("JOURNEY_CACHE_SECONDS", "85"))
 JOURNEY_LOOKUP_WORKERS = 4
 # How many of a board's trains are checked.
 MAX_CHECKED_TRAINS = 5
-# How many trains a board shows, plus any cancelled ones past their time.
+# How many trains a board shows, plus the latest cancelled ones past their
+# time (see MAX_PAST_CANCELLED).
 # They all come in the one board query.
 BOARD_TRAINS = 10
 # Trains on the board can reach the "to" station well after the last of them
@@ -1326,14 +1329,12 @@ def fetch_and_normalize_trains(route=None):
     candidates.sort(key=lambda t: t["_scheduled_dt"])
     # Cancelled trains past their time are extra, so they don't take a place
     # from a train that can still be caught.
-    normalized = []
-    places = BOARD_TRAINS
+    past_cancelled, others = [], []
     for train in candidates:
-        if train["status"] != "Cancelled" or not _expected_departure_passed(train, now):
-            if not places:
-                continue
-            places -= 1
-        normalized.append(train)
+        past = train["status"] == "Cancelled" and _expected_departure_passed(train, now)
+        (past_cancelled if past else others).append(train)
+    normalized = past_cancelled[-MAX_PAST_CANCELLED:] + others[:BOARD_TRAINS]
+    normalized.sort(key=lambda t: t["_scheduled_dt"])
     for idx, train in enumerate(normalized):
         train["id"] = idx + 1
     for train in normalized:
