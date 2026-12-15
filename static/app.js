@@ -336,7 +336,7 @@ function updateFeedErrorBanner(message, retryAfter = null, retryTotal = null) {
 const callingPointTemplate = document.getElementById("calling-point-template");
 const callingPointGroupTemplate = document.getElementById("calling-point-group-template");
 
-// Cache fetched calling points per service so re-opening a card (or a 30s
+// Cache fetched calling points per service so re-opening a card (or a
 // board refresh while it's expanded) can reuse a recent response.
 const callingPointsCache = new Map();
 const CALLING_POINTS_CACHE_MS = 30_000;
@@ -1278,7 +1278,7 @@ const NotifySettings = {
 
 // Remembers the last status/expected/platform we notified about per train
 // id, so a train sitting at "Delayed" (or on the same platform) doesn't
-// re-notify every 30s tick - only when something actually changes (goes
+// re-notify every refresh - only when something actually changes (goes
 // cancelled, delay grows, platform gets confirmed or changes, etc).
 const notifyMemory = new Map();
 

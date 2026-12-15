@@ -119,7 +119,7 @@ RTT_LOOKBACK_MINUTES = int(os.getenv("RTT_LOOKBACK_MINUTES", "30"))
 RTT_DETAILED = os.getenv("RTT_DETAILED", "true").lower() == "true"
 # How long a train can still show as at the platform after its expected
 # departure minute before it counts as held. RTT hears about a departure a
-# little after the train moves (and the board polls every 30s), so a train
+# little after the train moves (and the board polls every 60s), so a train
 # that left on time can show "at platform" for a minute or two - without
 # this it would flash "Delayed" and send a false held alert.
 HELD_GRACE_MINUTES = 2
@@ -759,9 +759,10 @@ def scheduled_service_destination(unique_identity):
 # --- Arrival at the destination, for "Arriving first" ---
 # The board query only knows when trains leave the boarding station, so each
 # train's calling points are looked up for its arrival at the "to" station.
-# Cached so a 30s refresh doesn't re-fetch all 10 trains every time: 85s
-# means every third refresh (about every 90s), with 5s to spare so a slow
-# lookup's later timestamp doesn't push it to a fourth. Trains held or not
+# Cached so a 60s refresh doesn't re-fetch all 10 trains every time: 85s
+# means every second refresh (about every 2 minutes), well clear of both
+# the first and the third. These lookups are most of what a board costs from
+# RTT's request limits (see REFRESH_SECONDS). Trains held or not
 # recorded leaving still move in the order every refresh - see
 # add_journey_arrivals().
 JOURNEY_CACHE_SECONDS = int(os.getenv("JOURNEY_CACHE_SECONDS", "85"))
@@ -1206,7 +1207,10 @@ def fetch_and_normalize_trains(route=None):
 RATE_LIMIT_MESSAGE = "Too many requests"
 REFRESH_ERROR_MESSAGE = "Live departures temporarily unavailable - retrying..."
 NO_TOKEN_MESSAGE = "RTT_TOKEN is not configured."
-REFRESH_SECONDS = 30
+# How often each board is fetched again. RTT allows 750 requests an hour in
+# all; a board with 10 trains uses about 360 of them at this rate (60 for
+# the board, 300 for its trains' calling points).
+REFRESH_SECONDS = 60
 # How many different routes can be live at once. Every live route costs RTT
 # requests from the one shared token, so this caps the total however many
 # people are using the site.
@@ -1464,7 +1468,7 @@ def refresh_loop_status():
 
 def tick(generation):
     """Background loop: refreshes every route someone is watching, each on
-    its own 30s cycle. Routes nobody is watching aren't fetched at all.
+    its own 60s cycle. Routes nobody is watching aren't fetched at all.
     Each refresh runs on its own thread, so a slow route never holds up the
     others or the loop itself."""
     global _last_tick
@@ -1583,7 +1587,7 @@ def is_timetable_only_on_board(unique_identity, from_code, to_code):
 def api_calling_points(unique_identity):
     """Stop-by-stop calling points for one train, fetched on demand when a
     card is expanded on the board (rather than upfront for every train, to
-    avoid a burst of extra RTT requests on every 30s refresh)."""
+    avoid a burst of extra RTT requests on every refresh)."""
     if not UNIQUE_IDENTITY_RE.match(unique_identity):
         return jsonify({"error": "Unknown train."}), 400
     if not calling_points_limiter.allow(client_ip()):
@@ -1669,7 +1673,7 @@ def on_connect(auth=None):
     browser. A first visit (or a remembered route that's no longer valid)
     has no route: the page asks where they're travelling, and nothing is
     fetched until they pick one."""
-    # Started here as well as in wsgi.py, so the 30s refreshes run however
+    # Started here as well as in wsgi.py, so the refreshes run however
     # the server was started (e.g. `gunicorn app:app`). Only starts once.
     start_background_thread()
     route = None
