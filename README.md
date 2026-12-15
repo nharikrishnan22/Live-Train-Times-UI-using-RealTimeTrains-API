@@ -1,6 +1,6 @@
 # Train Tracker
 
-A live departure board for your direct train journeys. Users can see which train gets there soonest. Tap the bell on a train to get desktop alerts when it's delayed or changes platform, or when a faster train turns up. Open the
+A live departures and arrivals board for UK trains. Users can see which train gets there soonest. Tap the bell on a train to get desktop alerts when it's delayed or changes platform, or when a faster train turns up. Open the
 mini player to keep your trains floating above your other windows.
 
 ![The mini player floating above other windows](screenshots/pip.png)
@@ -72,7 +72,7 @@ train-tracker/
 ├── templates/
 │   └── index.html        # Main page markup
 ├── static/
-│   ├── style.css         # Dark theme, shared by main page + PiP window
+│   ├── style.css         # Styles, shared by main page + PiP window
 │   ├── app.js            # Socket.IO client, board rendering, shared state
 │   ├── pip.js            # Document Picture-in-Picture logic
 │   └── operators/        # Operator logos, one SVG per operator code
@@ -95,7 +95,7 @@ of every other request, fetching a new one when it expires. It calls:
 
 | Endpoint | Used for |
 | --- | --- |
-| `GET /gb-nr/location` | The departure board, with query parameters such as `code` and `timeWindow` |
+| `GET /gb-nr/location` | The departures or arrivals board, with query parameters such as `code` and `timeWindow` |
 | `GET /rtt/service` | All of a train's stops, looked up by its `uniqueIdentity` |
 | `GET /data/stops` | The station list behind the From and To boxes |
 
@@ -103,6 +103,8 @@ The backend converts each RTT service entry into the payload the board
 uses. The main fields are:
 
 - `destination`, `time` (scheduled departure), `expected`, `status`
+- `arriving`, true on an arrivals board, where `time` is the scheduled arrival
+  and `destination` is where the train has come from
 - `platform`, `platformEstimated` (whether the platform is still only planned), `atPlatform`
 - `operatorCode`, `operatorName`
 - `uniqueIdentity`, the key used to fetch a train's stops
@@ -110,7 +112,7 @@ uses. The main fields are:
   train's arrival at your To station is known
 
 If `RTT_TOKEN` is missing or the requests fail, the app will not have any
-live departures to display, so make sure the environment variables are set
+live trains to display, so make sure the environment variables are set
 correctly before launching the server.
 
 ## Credits
