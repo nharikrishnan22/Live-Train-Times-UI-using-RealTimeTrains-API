@@ -26,7 +26,7 @@ mini player to keep your trains floating above your other windows.
 *   **Stops:** Click to expand a train card and see every stop with predicted arrival times.
 *   **Sort Order:** Order the board by *Leaving first* (the default) or *Arriving first* (when a *To* station is set).
 *   **Operator Filter:** When more than one Train Operating Company (TOC) operates on the route, pick which operators' trains to show.
-*   **Desktop Notifications:** Watch a train to get desktop alerts when it is delayed, cancelled or back on time, when its platform is announced, confirmed or changed, when it is at the platform, and when a faster train to your destination comes along.
+*   **Desktop Notifications:** Watch a train to get desktop alerts when it is 5 or more minutes late, cancelled or back on time, when its platform is confirmed or changed, when it is at the platform, and when a faster train to your destination comes along.
 *   **Document Picture-in-Picture:** Includes a floating "mini player" that stays on top of other windows (supported in Chrome/Edge 116+).
 
 ## Setup
