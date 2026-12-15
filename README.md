@@ -19,6 +19,7 @@ mini player to keep your trains floating above your other windows.
 
 *   **Live Updates:** The board updates on its own as new data comes in, pushed to the browser over Socket.IO.
 *   **Arrivals:** Switch to *Arrivals* to see trains due at a station, from anywhere or from one station you pick.
+*   **Recent Searches:** Click into *From* to go back to one of your last three journeys or last three stations, or into *Arriving at* for your last three arrivals stations.
 *   **All Departures:** Leave *To* blank to see every departure from a station, wherever they're going.
 *   **Calling Points:** Users can click to expand a train card and view full, stop-by-stop calling points with predicted arrival times.
 *   **Sort Order:** Order the board by *Leaving first* (the default) or *Arriving first* (when a *To* station is set).

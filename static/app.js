@@ -2070,21 +2070,46 @@ let allStops = [];
 // Whether the form (and so the next board) is for arrivals.
 let arrivalsMode = false;
 
-// Offered when someone clicks into an empty From or To box, so a first
-// visit can start with one tap. Names here are a fallback: the station
-// list's own names are used once it has loaded.
-const POPULAR_ROUTES = [
-  { from: "EUS", fromName: "London Euston", to: "MAN", toName: "Manchester Piccadilly" },
-  { from: "KGX", fromName: "London Kings Cross", to: "EDB", toName: "Edinburgh" },
-  { from: "PAD", fromName: "London Paddington", to: "BRI", toName: "Bristol Temple Meads" },
-  { from: "EUS", fromName: "London Euston", to: "BHM", toName: "Birmingham New Street" },
-  { from: "EDB", fromName: "Edinburgh", to: "GLQ", toName: "Glasgow Queen Street" },
-  { from: "LDS", fromName: "Leeds", to: "MAN", toName: "Manchester Piccadilly" },
-];
+// The last few boards looked at, newest first, offered when someone clicks
+// into the first station box: journeys between two stations, and single
+// stations. Departures and arrivals each have their own. One more of each
+// is kept than is shown, as the board on screen is left out.
+const RECENT_STORAGE_KEY = "train-tracker-recent";
+const RECENT_SHOWN = 3;
+const RECENT_KEPT = RECENT_SHOWN + 1;
 
-function stationName(code, fallback) {
-  const stop = allStops.find((s) => s.shortCode.toUpperCase() === code);
-  return stop ? stop.description : fallback;
+function isJourney(route) {
+  return Boolean(route.from && route.to);
+}
+
+function recentBoards(arrivals) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(RECENT_STORAGE_KEY) || "{}");
+    const list = saved[arrivals ? "arrivals" : "departures"];
+    return Array.isArray(list) ? list.filter((r) => r && (arrivals ? r.to : r.from)) : [];
+  } catch (err) {
+    return [];
+  }
+}
+
+function rememberBoard(route) {
+  const board = {
+    ...routeCodesOf(route),
+    fromName: route.from_description || route.from || "",
+    toName: route.to_description || route.to || "",
+  };
+  const lists = { departures: recentBoards(false), arrivals: recentBoards(true) };
+  const kind = route.arrivals ? "arrivals" : "departures";
+  const all = [board, ...lists[kind].filter((r) => !sameRoute(r, board))];
+  lists[kind] = [
+    ...all.filter(isJourney).slice(0, RECENT_KEPT),
+    ...all.filter((r) => !isJourney(r)).slice(0, RECENT_KEPT),
+  ];
+  try {
+    localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(lists));
+  } catch (err) {
+    console.warn("Couldn't save recent searches:", err);
+  }
 }
 
 async function loadStops() {
@@ -2098,7 +2123,7 @@ async function loadStops() {
 }
 
 // renderEmpty(list) fills the list for an empty box and returns whether it
-// added anything (used for the popular routes).
+// added anything (used for recent searches).
 function setupAutocomplete(inputId, codeInputId, listId, renderEmpty = null) {
   const input = document.getElementById(inputId);
   const codeInput = document.getElementById(codeInputId);
@@ -2124,12 +2149,12 @@ function setupAutocomplete(inputId, codeInputId, listId, renderEmpty = null) {
   function renderSuggestions(query) {
     list.innerHTML = "";
     const q = query.trim().toLowerCase();
-    // Popular routes are wider than a station name, so their list gets
-    // to grow past the box (see .suggestions.popular).
-    list.classList.remove("popular");
+    // Recent routes are wider than a station name, so their list gets
+    // to grow past the box (see .suggestions.recent).
+    list.classList.remove("recent");
     if (!q) {
       const shown = Boolean(renderEmpty && renderEmpty(list));
-      list.classList.toggle("popular", shown);
+      list.classList.toggle("recent", shown);
       list.classList.toggle("open", shown);
       return;
     }
@@ -2168,8 +2193,10 @@ function setupAutocomplete(inputId, codeInputId, listId, renderEmpty = null) {
     renderSuggestions(input.value);
   });
 
+  // With a station already picked, treat the box as empty: matches for the
+  // name that's there are no use until it's being changed.
   input.addEventListener("focus", () => {
-    renderSuggestions(input.value);
+    renderSuggestions(codeInput.value ? "" : input.value);
   });
 
   input.addEventListener("blur", () => {
@@ -2179,40 +2206,50 @@ function setupAutocomplete(inputId, codeInputId, listId, renderEmpty = null) {
   return { input, codeInput };
 }
 
-// Popular routes, while both boxes are still empty. Picking one fills in
-// both stations and shows its departures straight away.
-function renderPopularRoutes(list) {
-  if (arrivalsMode) return false;
-  if (fromField.input.value.trim() || toField.input.value.trim()) return false;
-  const heading = document.createElement("li");
-  heading.className = "suggestions-heading";
-  heading.textContent = "Popular routes";
-  // Clicking the heading shouldn't close the list.
-  heading.addEventListener("mousedown", (e) => e.preventDefault());
-  list.appendChild(heading);
-  POPULAR_ROUTES.forEach((r) => {
-    const fromName = stationName(r.from, r.fromName);
-    const toName = stationName(r.to, r.toName);
-    const li = document.createElement("li");
-    li.className = "suggestion-route";
-    li.textContent = `${fromName} → ${toName}`;
-    li.addEventListener("mousedown", (e) => {
-      e.preventDefault();
-      fromField.input.value = fromName;
-      fromField.codeInput.value = r.from;
-      toField.input.value = toName;
-      toField.codeInput.value = r.to;
-      list.classList.remove("open");
-      document.activeElement.blur();
-      routeForm.requestSubmit();
+// Recent journeys, then recent stations - or for arrivals, just stations.
+// Picking one fills in the form and shows it straight away.
+function renderRecentBoards(list) {
+  const onScreen = window.TrainTracker.dataRoute;
+  const recent = recentBoards(arrivalsMode).filter((r) => !sameRoute(r, onScreen));
+
+  const pick = (r) => {
+    const ends = [[r.from, r.fromName], [r.to, r.toName]];
+    if (arrivalsMode) ends.reverse();
+    [fromField, toField].forEach((field, i) => {
+      [field.codeInput.value, field.input.value] = ends[i];
     });
-    list.appendChild(li);
-  });
-  return true;
+    list.classList.remove("open");
+    document.activeElement.blur();
+    routeForm.requestSubmit();
+  };
+
+  const addSection = (title, boards) => {
+    if (boards.length === 0) return;
+    const heading = document.createElement("li");
+    heading.className = "suggestions-heading";
+    heading.textContent = title;
+    // Clicking the heading shouldn't close the list.
+    heading.addEventListener("mousedown", (e) => e.preventDefault());
+    list.appendChild(heading);
+    boards.slice(0, RECENT_SHOWN).forEach((r) => {
+      const li = document.createElement("li");
+      li.className = "suggestion-route";
+      li.textContent = [r.fromName, r.toName].filter(Boolean).join(" → ");
+      li.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        pick(r);
+      });
+      list.appendChild(li);
+    });
+  };
+
+  if (!arrivalsMode) addSection("Recent journeys", recent.filter(isJourney));
+  addSection("Recent stations", recent.filter((r) => !isJourney(r)));
+  return list.children.length > 0;
 }
 
-const fromField = setupAutocomplete("from-input", "from-code", "from-suggestions", renderPopularRoutes);
-const toField = setupAutocomplete("to-input", "to-code", "to-suggestions", renderPopularRoutes);
+const fromField = setupAutocomplete("from-input", "from-code", "from-suggestions", renderRecentBoards);
+const toField = setupAutocomplete("to-input", "to-code", "to-suggestions");
 
 document.getElementById("swap-btn").addEventListener("click", () => {
   const fromVal = fromField.input.value;
@@ -2337,6 +2374,7 @@ socket.on("route_updated", (route) => {
   if (!tracker.dataRoute || !sameRoute(tracker.dataRoute, routeCodes)) {
     tracker.pendingRoute = routeCodes;
     refreshViews();
+    rememberBoard(route);
   }
   saveRoute(routeCodes);
 

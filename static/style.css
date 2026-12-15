@@ -346,17 +346,11 @@ body {
   white-space: nowrap;
 }
 
-/* Popular routes: as wide as the longest route, not just the box. The To
-   box's list grows leftwards so it stays on screen. */
-.suggestions.popular {
+/* Recent searches: as wide as the longest route, not just the box. */
+.suggestions.recent {
   right: auto;
   width: max-content;
   max-width: calc(100vw - 48px);
-}
-
-#to-suggestions.popular {
-  left: auto;
-  right: 0;
 }
 
 .swap-btn {
