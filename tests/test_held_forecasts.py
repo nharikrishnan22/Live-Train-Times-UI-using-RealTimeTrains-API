@@ -109,10 +109,12 @@ class BoardGraceTests(unittest.TestCase):
         self.assertTrue(is_still_on_board(self.train(), datetime(2026, 12, 13, 15, 30)))
         self.assertTrue(is_still_on_board(self.train(at_platform=False), datetime(2026, 12, 13, 15, 30)))
 
-    def test_cancelled_train_leaves_once_its_time_has_passed(self):
+    def test_cancelled_train_stays_thirty_minutes_after_its_time(self):
         train = {**self.train(at_platform=False), "status": "Cancelled", "expected": "Cancelled"}
-        self.assertTrue(is_still_on_board(train, datetime(2026, 12, 13, 15, 0, 59)))
-        self.assertFalse(is_still_on_board(train, datetime(2026, 12, 13, 15, 1)))
+        for timetable_only in (False, True):  # a cancelled bus is no different
+            train["timetableOnly"] = timetable_only
+            self.assertTrue(is_still_on_board(train, datetime(2026, 12, 13, 15, 30, 59)))
+            self.assertFalse(is_still_on_board(train, datetime(2026, 12, 13, 15, 31)))
 
     def test_unrecorded_train_reads_delayed_after_the_same_grace_period(self):
         train = self.train(at_platform=False)

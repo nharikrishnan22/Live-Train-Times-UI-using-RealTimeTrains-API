@@ -123,6 +123,10 @@ RTT_DETAILED = os.getenv("RTT_DETAILED", "true").lower() == "true"
 # that left on time can show "at platform" for a minute or two - without
 # this it would flash "Delayed" and send a false held alert.
 HELD_GRACE_MINUTES = 2
+# How long a cancelled train stays on the board after its time, so someone
+# turning up late for it can see what happened. RTT_LOOKBACK_MINUTES has to
+# reach back this far for RTT to still list it.
+CANCELLED_KEEP_MINUTES = 30
 # How long a train stays on an arrivals board after arriving, so someone
 # meeting it can see that it's in and where.
 ARRIVED_KEEP_MINUTES = 3
@@ -786,7 +790,8 @@ JOURNEY_CACHE_SECONDS = int(os.getenv("JOURNEY_CACHE_SECONDS", "85"))
 JOURNEY_LOOKUP_WORKERS = 4
 # How many of a board's trains are checked.
 MAX_CHECKED_TRAINS = 5
-# How many trains a board shows. They all come in the one board query.
+# How many trains a board shows, plus any cancelled ones past their time.
+# They all come in the one board query.
 BOARD_TRAINS = 10
 # Trains on the board can reach the "to" station well after the last of them
 # leaves, so the arrivals query (fetch_arrival_times) looks this much further.
@@ -1298,14 +1303,14 @@ def is_still_on_board(train, now):
     """Whether a (not recorded as departed) train belongs on the board. With
     no departure recorded it may not have left, so it stays - shown as
     "Delayed" by mark_overdue() - until RTT records it leaving or it drops
-    out of the RTT_LOOKBACK_MINUTES window. A cancelled train, and a
-    timetable-only bus (which RTT can't record leaving), leaves once its
-    scheduled minute is over."""
+    out of the RTT_LOOKBACK_MINUTES window. A cancelled train leaves
+    CANCELLED_KEEP_MINUTES after its time, and a timetable-only bus (which
+    RTT can't record leaving) once its scheduled minute is over."""
+    if train["status"] == "Cancelled" and not train.get("atPlatform"):
+        return not _expected_departure_passed(train, now, CANCELLED_KEEP_MINUTES)
     if train.get("timetableOnly"):
         return not _expected_departure_passed(train, now)
-    if train.get("atPlatform") or train["status"] != "Cancelled":
-        return True
-    return not _expected_departure_passed(train, now)
+    return True
 
 
 def fetch_and_normalize_trains(route=None):
@@ -1319,7 +1324,16 @@ def fetch_and_normalize_trains(route=None):
     # Filter before taking the first ones, so gone trains don't use up slots.
     candidates = [mark_overdue(t, now) for t in candidates if is_still_on_board(t, now)]
     candidates.sort(key=lambda t: t["_scheduled_dt"])
-    normalized = candidates[:BOARD_TRAINS]
+    # Cancelled trains past their time are extra, so they don't take a place
+    # from a train that can still be caught.
+    normalized = []
+    places = BOARD_TRAINS
+    for train in candidates:
+        if train["status"] != "Cancelled" or not _expected_departure_passed(train, now):
+            if not places:
+                continue
+            places -= 1
+        normalized.append(train)
     for idx, train in enumerate(normalized):
         train["id"] = idx + 1
     for train in normalized:

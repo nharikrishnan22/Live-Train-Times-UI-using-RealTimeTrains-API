@@ -55,6 +55,20 @@ class AllDeparturesTests(unittest.TestCase):
             app.with_journey_arrivals(trains, {"from": "HPL", "to": ""})
         self.assertEqual(fetch.call_count, 5)
 
+    def test_past_cancelled_trains_dont_take_a_place(self):
+        services = [service(n, n - 5) for n in range(1, 5)]  # 1 to 4 minutes ago
+        services += [service(n, n) for n in range(5, 31)]
+        for cancelled in (0, 2, 5):  # two past their time, and one still to come
+            services[cancelled]["temporalData"]["departure"]["isCancelled"] = True
+        for gone in (1, 3):
+            services[gone]["temporalData"]["departure"]["realtimeActual"] = "2026-12-15T13:37:00"
+        with patch.object(app, "scheduled_service_destination", return_value="Leeds"):
+            trains = self.fetch(services)
+        self.assertEqual([t["uniqueIdentity"].split(":")[1] for t in trains],
+                         ["T1", "T3", *(f"T{n}" for n in range(5, 15))])
+        self.assertEqual([t["status"] for t in trains].count("Cancelled"), 3)
+        self.assertEqual([t["id"] for t in trains], list(range(1, 13)))
+
     def journeys(self, points, minutes=13):
         trains = self.fetch([service(1, minutes)])
         with patch.object(app, "fetch_calling_points", return_value=points):

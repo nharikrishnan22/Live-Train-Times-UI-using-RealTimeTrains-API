@@ -121,6 +121,10 @@ class AddJourneyArrivalsTests(unittest.TestCase):
     def setUp(self):
         app._journey_cache.clear()
         self.addCleanup(app._journey_cache.clear)
+        # Before any of these trains set off, so none reads as overdue.
+        clock = patch.object(app, "_board_now", return_value=datetime(2026, 12, 12, 19, 0))
+        clock.start()
+        self.addCleanup(clock.stop)
 
     def test_adds_arrival_journey_time_and_sort_key(self):
         trains = [board_train()]
