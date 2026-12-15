@@ -73,7 +73,7 @@ class JourneyArrivalTests(unittest.TestCase):
             info = journey_arrival("gb-nr:A1:2026-12-12", "ELY", "CBG")
         self.assertEqual(info, {"arrival": "20:13", "arrivalScheduled": "20:13", "stopsBetween": 2})
         fetch.assert_called_once_with("gb-nr:A1:2026-12-12", current_short_codes=["ELY"],
-                                      to_short_codes=["CBG"])
+                                      to_short_codes=["CBG"], timetable_only=False)
 
     def test_live_arrival_preferred(self):
         points = [point("Ely", "19:48", current=True),

@@ -854,6 +854,12 @@ body {
   color: var(--red);
 }
 
+/* A bus with no live data: neither on time nor late, just the timetable. */
+.status-timetabled {
+  background: var(--border);
+  color: var(--text-dim);
+}
+
 .loading {
   color: var(--text-dim);
   text-align: center;

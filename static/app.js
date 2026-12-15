@@ -92,6 +92,7 @@ function trainKey(t) {
 
 function statusClass(status) {
   if (status === "Delayed") return "status-delayed";
+  if (status === "Timetabled") return "status-timetabled";
   if (status === "Cancelled") return "status-cancelled";
   return "status-on-time";
 }
@@ -513,8 +514,15 @@ function buildCallingPointSegments(points, startIdx, endIdx) {
 // Works out whether the train was/is on time as of the user's boarding
 // station, using the same schedule-vs-expected clock time comparison used
 // for the top-level delay notifications.
+// A bus with no live data (see timetableOnly in app.py): its stops are
+// drawn plainly, in the same near-black as the times, with no line colour,
+// since nothing says whether it's on time.
+const TIMETABLE_ONLY_COLOR = "#333530";
+const PLAIN_TRACK_COLOR = "#9e9e9e";
+
 function callingPointOnTimeColor(point) {
   if (!point) return "var(--border)";
+  if (point.timetableOnly) return TIMETABLE_ONLY_COLOR;
   if (point.status === "cancelled") return "var(--red)";
   // Still standing past its departure time: this stop and every one ahead
   // read "Delayed", station names included.
@@ -547,6 +555,9 @@ function buildCallingPointLi(point) {
   const heldDelayed = Boolean(point.heldDelayed) && point.status !== "cancelled";
   if (point.status === "cancelled") {
     due.textContent = "Cancelled";
+  } else if (point.timetableOnly) {
+    // Only the timetable is known: nothing to say under the time.
+    due.textContent = "";
   } else if (["departed", "arrived"].includes(point.status) && point.actual) {
     due.textContent = point.actual;
   } else if (point.noReport) {
@@ -589,7 +600,9 @@ function applyProgressLineColor(listEl, points, startIdx, atPlatform = false, la
   const originPoint = points[startIdx];
   // Still at the platform past its departure time: late, whatever the
   // (not yet updated) calling point times say - matches the "Delayed" pill.
-  const color = lateAtPlatform ? "var(--red)" : callingPointOnTimeColor(originPoint);
+  const color = originPoint && originPoint.timetableOnly
+    ? PLAIN_TRACK_COLOR
+    : lateAtPlatform ? "var(--red)" : callingPointOnTimeColor(originPoint);
 
   if (!listEl || listEl.children.length === 0) return;
 

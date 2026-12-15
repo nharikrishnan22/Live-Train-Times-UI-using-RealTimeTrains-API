@@ -195,8 +195,30 @@ def _lateness_minutes(block):
     return None
 
 
+TIMETABLED = "Timetabled"
+LIVE_TIME_FIELDS = ("realtimeForecast", "realtimeActual",
+                    "realtimeAdvertisedLateness", "realtimeInternalLateness")
+
+
+def has_live_data(temporal_data):
+    """Whether RTT has any live information for a service at a stop: a
+    forecast, recorded or lateness time on its arrival or departure, or a
+    report of it standing at the platform."""
+    temporal_data = temporal_data or {}
+    if temporal_data.get("status") == "AT_PLATFORM":
+        return True
+    for block in (temporal_data.get("departure"), temporal_data.get("arrival")):
+        if isinstance(block, dict) and any(block.get(f) is not None for f in LIVE_TIME_FIELDS):
+            return True
+    return False
+
+
 def normalize_service_to_train(service, train_id):
-    """Convert an RTT location service into the existing train payload shape."""
+    """Convert an RTT location service into the existing train payload shape.
+
+    A rail replacement bus with no live data here is "timetableOnly": RTT
+    has nothing on where it is, so it shows "Timetabled" rather than being
+    called on time or (once its time passes) "Delayed"."""
     temporal_data = service.get("temporalData", {}) or {}
 
     # RTT calls a service at a station via a "departure" block (and/or an
@@ -247,9 +269,16 @@ def normalize_service_to_train(service, train_id):
                 delay_minutes = max(lateness, 0)
                 break
 
+    schedule_metadata = service.get("scheduleMetadata", {}) or {}
+    mode = (schedule_metadata.get("modeType") or "TRAIN").upper()
+    timetable_only = mode == "BUS" and not has_live_data(temporal_data)
+
     if is_cancelled:
         status = "Cancelled"
         expected = "Cancelled"
+    elif timetable_only:
+        status = TIMETABLED
+        expected = TIMETABLED
     elif delay_minutes > 0:
         status = "Delayed"
         expected = expected_text("Delayed", scheduled_dt, delay_minutes)
@@ -287,8 +316,6 @@ def normalize_service_to_train(service, train_id):
         platform = "—"
     platform = str(platform)
 
-    schedule_metadata = service.get("scheduleMetadata", {}) or {}
-    mode = (schedule_metadata.get("modeType") or "TRAIN").upper()
     operator = schedule_metadata.get("operator", {}) or {}
     operator_code = operator.get("code")
     operator_name = operator.get("name")
@@ -309,6 +336,7 @@ def normalize_service_to_train(service, train_id):
         "status": status,
         "expected": expected,
         "mode": mode,
+        "timetableOnly": timetable_only,
         "operatorCode": operator_code,
         "operatorName": operator_name,
         "uniqueIdentity": unique_identity,
@@ -643,11 +671,17 @@ def mark_passed_without_report(points):
     return points
 
 
-def fetch_calling_points(unique_identity, current_short_codes=None, to_short_codes=None):
+def fetch_calling_points(unique_identity, current_short_codes=None, to_short_codes=None,
+                         timetable_only=False):
     """Fetch the full stop-by-stop calling points for one service from
     RTT's /rtt/service lookup, keyed by its uniqueIdentity (e.g.
     "gb-nr:C82320:2026-07-26" - namespace:identity:departureDate, taken
-    straight from that service's scheduleMetadata.uniqueIdentity)."""
+    straight from that service's scheduleMetadata.uniqueIdentity).
+
+    timetable_only is for a bus with no live data (see
+    normalize_service_to_train): RTT never records it anywhere, so it
+    isn't treated as held - its stops keep their timetabled times and each
+    is marked timetableOnly for the panel to draw plainly."""
     url = f"{RTT_BASE_URL}/rtt/service?{urlencode({'uniqueIdentity': unique_identity}, safe=':')}"
     payload = rtt_get(url, "service")
 
@@ -664,7 +698,11 @@ def fetch_calling_points(unique_identity, current_short_codes=None, to_short_cod
     for point in points:
         del point["_scheduled_dt"]
     mark_passed_without_report(points)
-    push_back_held_forecasts(points, now)
+    if timetable_only:
+        for point in points:
+            point["timetableOnly"] = True
+    else:
+        push_back_held_forecasts(points, now)
     if points:
         points[0]["isOrigin"] = True
         points[-1]["isDestination"] = True
@@ -802,15 +840,16 @@ def _held_up_the_line(points, boarding_idx):
     return {"station": stop["station"], "time": stop["time"], "liveTime": stop.get("liveTime")}
 
 
-def journey_arrival(unique_identity, from_code, to_code):
+def journey_arrival(unique_identity, from_code, to_code, timetable_only=False):
     """Arrival details at to_code for one service boarded at from_code:
     {"arrival", "arrivalScheduled", "stopsBetween"}, or None if the service
     doesn't reach to_code after boarding (or is cancelled there). Has
     "leftBoarding": True instead if RTT has recorded it at a stop after
     from_code - it's gone, even with no departure recorded there - or
     "cantAlight": True if passengers can't get off at to_code (pick up
-    only, or not a passenger stop)."""
-    key = (unique_identity, from_code, to_code)
+    only, or not a passenger stop). timetable_only as for
+    fetch_calling_points."""
+    key = (unique_identity, from_code, to_code, timetable_only)
     now = datetime.now()
     with _journey_cache_lock:
         cached = _journey_cache.get(key)
@@ -818,7 +857,7 @@ def journey_arrival(unique_identity, from_code, to_code):
         return cached[1]
 
     points = fetch_calling_points(unique_identity, current_short_codes=[from_code],
-                                  to_short_codes=[to_code])
+                                  to_short_codes=[to_code], timetable_only=timetable_only)
     boarding_idx = next((i for i, p in enumerate(points) if p.get("isCurrent")), None)
     dest_idx = next((i for i, p in enumerate(points)
                      if p.get("isToStation") and (boarding_idx is None or i > boarding_idx)), None)
@@ -898,7 +937,8 @@ def add_journey_arrivals(train_list, from_code, to_code):
         if not train.get("uniqueIdentity"):
             return None
         try:
-            return journey_arrival(train["uniqueIdentity"], from_code, to_code)
+            return journey_arrival(train["uniqueIdentity"], from_code, to_code,
+                                   timetable_only=bool(train.get("timetableOnly")))
         except Exception as exc:
             log.warning("[journey] %s arrival lookup failed: %s", train.get("uniqueIdentity"), exc)
             return None
@@ -1038,7 +1078,11 @@ def mark_overdue(train, now):
     platform or not) is late once the time RTT expected it to leave, plus
     HELD_GRACE_MINUTES, is over - even if RTT hasn't moved its expected time.
     Show "Delayed" with no time rather than a stale "On time" or "Exp 20:47".
-    The grace period covers RTT recording a departure a minute or two late."""
+    The grace period covers RTT recording a departure a minute or two late.
+    A timetable-only bus is never marked: RTT can't record it leaving, and
+    it comes off the board at its time instead (see is_still_on_board)."""
+    if train.get("timetableOnly"):
+        return train
     if train["status"] != "Cancelled" and _expected_departure_passed(train, now, HELD_GRACE_MINUTES):
         train["status"] = "Delayed"
         train["expected"] = "Delayed"
@@ -1050,8 +1094,11 @@ def is_still_on_board(train, now):
     """Whether a (not recorded as departed) train belongs on the board. With
     no departure recorded it may not have left, so it stays - shown as
     "Delayed" by mark_overdue() - until RTT records it leaving or it drops
-    out of the RTT_LOOKBACK_MINUTES window. A cancelled train leaves once
-    its time has passed."""
+    out of the RTT_LOOKBACK_MINUTES window. A cancelled train, and a
+    timetable-only bus (which RTT can't record leaving), leaves once its
+    scheduled minute is over."""
+    if train.get("timetableOnly"):
+        return not _expected_departure_passed(train, now)
     if train.get("atPlatform") or train["status"] != "Cancelled":
         return True
     return not _expected_departure_passed(train, now)
@@ -1439,6 +1486,20 @@ def _route_from_args():
     return [c if re.fullmatch(r"[A-Z0-9]{2,8}", c) else None for c in codes]
 
 
+def is_timetable_only_on_board(unique_identity, from_code, to_code):
+    """Whether the board for from_code > to_code has this service as a
+    timetable-only bus. Taken from the server's own board rather than
+    anything the page sends; False if that route isn't live."""
+    if not from_code or not to_code:
+        return False
+    board = get_board({"from": from_code, "to": to_code}, create=False)
+    if board is None:
+        return False
+    with board.lock:
+        return any(t.get("uniqueIdentity") == unique_identity and t.get("timetableOnly")
+                   for t in board.trains)
+
+
 @app.route("/api/calling-points/<path:unique_identity>")
 def api_calling_points(unique_identity):
     """Stop-by-stop calling points for one train, fetched on demand when a
@@ -1456,6 +1517,7 @@ def api_calling_points(unique_identity):
             unique_identity,
             current_short_codes=[from_code] if from_code else None,
             to_short_codes=[to_code] if to_code else None,
+            timetable_only=is_timetable_only_on_board(unique_identity, from_code, to_code),
         )
     except RttRateLimitedError as exc:
         log.warning("[calling-points] %s failed: %s", unique_identity, exc)
