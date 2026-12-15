@@ -733,9 +733,11 @@ function applyProgressLineColor(listEl, points, startIdx, atPlatform = false, la
       }
 
       // The clock only says where the train should be by its forecasts, and
-      // RTT stops moving those while a train is held - so it can't be placed
-      // past the next stop it hasn't been recorded at. A stop it's standing
-      // at (arrived, not yet left) pins it there.
+      // RTT stops moving those while a train is held - so it waits halfway to
+      // the next stop until it's recorded there: a circle on that stop would
+      // say it had arrived. A stop it's standing at (arrived, not yet left)
+      // pins it there.
+      const MAX_UNRECORDED_PROGRESS = 0.5;
       let reachedIdx = -1;
       let heldIdx = -1;
       points.forEach((p, i) => {
@@ -745,7 +747,15 @@ function applyProgressLineColor(listEl, points, startIdx, atPlatform = false, la
       });
       if (heldIdx < reachedIdx) heldIdx = -1;
       const nextIdx = reachedIdx + 1;
-      if (heldIdx === -1 && anchorIdx >= nextIdx && nextIdx < points.length) heldIdx = nextIdx;
+      let dueAtNext = false;
+      if (heldIdx === -1 && anchorIdx >= nextIdx && nextIdx < points.length) {
+         if (reachedIdx === -1) {
+            heldIdx = nextIdx; // only just due to leave its first stop
+         } else {
+            dueAtNext = true;
+            anchorIdx = reachedIdx;
+         }
+      }
       // Recorded further along than its forecasts suggest: start from there.
       if (reachedIdx > anchorIdx) anchorIdx = reachedIdx;
 
@@ -787,11 +797,13 @@ function applyProgressLineColor(listEl, points, startIdx, atPlatform = false, la
          if (anchorY !== null && nextY !== null) {
             const timeDiff = nextPt.mins - anchorPt.mins;
             // !(> 0) also catches a stop with no live time (NaN).
-            if (anchorY === nextY || !(timeDiff > 0)) {
+            if (dueAtNext) {
+               dotY = anchorY + MAX_UNRECORDED_PROGRESS * (nextY - anchorY);
+            } else if (anchorY === nextY || !(timeDiff > 0)) {
                dotY = anchorY;
             } else {
                const ratio = (currentMinutes - anchorPt.mins) / timeDiff;
-               const clampedRatio = Math.max(0, Math.min(1, ratio));
+               const clampedRatio = Math.max(0, Math.min(MAX_UNRECORDED_PROGRESS, ratio));
                dotY = anchorY + clampedRatio * (nextY - anchorY);
             }
          } else if (anchorY !== null) {
