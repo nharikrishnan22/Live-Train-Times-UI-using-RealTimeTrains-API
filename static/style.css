@@ -779,6 +779,19 @@ body {
   white-space: nowrap;
 }
 
+/* A missing logo shows the operator's name; a long one is cut short with
+   "…" (the full name is in the badge's tooltip). */
+.operator-badge.operator-name {
+  display: block;
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0;
+  line-height: 28px;
+}
+
 .card-status {
   flex-shrink: 0;
   display: flex;
@@ -922,6 +935,11 @@ body {
   height: 18px;
   padding: 0 6px;
   font-size: 10px;
+}
+
+.pip-body .operator-badge.operator-name {
+  max-width: 80px;
+  line-height: 18px;
 }
 
 .pip-body .status-pill {

@@ -24,10 +24,12 @@ function iconSvgFor(train) {
 }
 
 // Renders an operator logo into the given container, falling back to a
-// text badge (e.g. "SW") if no logo file exists at /static/operators/<code>.svg
-// for that operator. Built via DOM APIs rather than innerHTML strings since
-// operatorName comes from the live feed and shouldn't be trusted as markup.
-function renderOperatorBadge(container, train) {
+// text badge with the operator's name (e.g. "Lumo") if no logo file exists
+// at /static/operators/<code>.svg for that operator - or its code (e.g. "LD")
+// with showName off, or if RTT sent no name. Built via DOM APIs rather than
+// innerHTML strings since operatorName comes from the live feed and
+// shouldn't be trusted as markup.
+function renderOperatorBadge(container, train, { showName = true } = {}) {
   container.innerHTML = "";
   if (!train || !train.operatorCode) return;
 
@@ -41,8 +43,9 @@ function renderOperatorBadge(container, train) {
   img.title = label;
   img.onerror = () => {
     const badge = document.createElement("span");
-    badge.className = "operator-badge";
-    badge.textContent = code;
+    const asName = showName && label !== code;
+    badge.className = asName ? "operator-badge operator-name" : "operator-badge";
+    badge.textContent = asName ? label : code;
     badge.title = label;
     container.replaceChildren(badge);
   };
@@ -1755,8 +1758,9 @@ function operatorOption(label, checked, onChange, operator) {
   if (operator) {
     const logoSlot = document.createElement("span");
     logoSlot.className = "operator-option-logo";
-    renderOperatorBadge(logoSlot, operator);
-    // The name is right next to it, so screen readers don't need it twice.
+    // The name is right next to it, so a missing logo shows the code, and
+    // screen readers don't need the name twice.
+    renderOperatorBadge(logoSlot, operator, { showName: false });
     const img = logoSlot.querySelector("img");
     if (img) img.alt = "";
     row.appendChild(logoSlot);
