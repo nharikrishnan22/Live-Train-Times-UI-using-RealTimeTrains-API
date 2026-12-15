@@ -12,7 +12,7 @@
     <div class="topbar-title">
       <span class="dot"></span>
       <div>
-        <h1>Departures</h1>
+        <h1>Train Tracker</h1>
         <p class="route-subtitle hidden" id="route-subtitle"></p>
       </div>
     </div>
@@ -31,7 +31,7 @@
             <button id="notify-permission-btn" class="notify-permission-btn" type="button">Enable</button>
           </div>
           <p class="notify-panel-hint">
-            Tap the bell on a departure to get alerted the moment it's delayed or cancelled.
+            Tap the bell on a train to get alerted the moment it's delayed or cancelled.
           </p>
         </div>
       </div>
@@ -42,9 +42,13 @@
   </header>
 
   <section class="route-form-wrap">
+    <div class="board-toggle" id="board-toggle" role="group" aria-label="Show">
+      <button type="button" data-board="dep" aria-pressed="true">Departures</button>
+      <button type="button" data-board="arr" aria-pressed="false">Arrivals</button>
+    </div>
     <form id="route-form" class="route-form" autocomplete="off">
       <div class="route-field">
-        <label for="from-input">From</label>
+        <label for="from-input" id="from-label">From</label>
         <input type="text" id="from-input" />
         <input type="hidden" id="from-code" />
         <ul class="suggestions" id="from-suggestions"></ul>
@@ -53,13 +57,13 @@
       <button type="button" id="swap-btn" class="swap-btn" title="Swap stations">⇄</button>
 
       <div class="route-field">
-        <label for="to-input">To</label>
+        <label for="to-input" id="to-label">To</label>
         <input type="text" id="to-input" placeholder="Optional" />
         <input type="hidden" id="to-code" />
         <ul class="suggestions" id="to-suggestions"></ul>
       </div>
 
-      <button type="submit" class="update-btn">Show departures</button>
+      <button type="submit" class="update-btn" id="update-btn">Show departures</button>
     </form>
     <p class="route-error hidden" id="route-error"></p>
   </section>

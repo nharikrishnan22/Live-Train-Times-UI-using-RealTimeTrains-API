@@ -86,12 +86,20 @@ window.TrainTracker = {
 // key off RTT's uniqueIdentity (e.g. "gb-nr:G77089:2026-12-12"): one run of
 // one service on one day. Unlike time + destination, it also tells apart two
 // services leaving at the same time for the same place (replacement buses).
+// On an arrivals board the same train is about its arrival instead, so it's
+// watched and opened separately from its departure.
 function trainKey(t) {
-  return t.uniqueIdentity;
+  return t.arriving ? `${t.uniqueIdentity}|arrival` : t.uniqueIdentity;
+}
+
+// "14:18 to Leeds", or "14:18 from Leeds" on an arrivals board.
+function trainLabel(t) {
+  return `${t.time} ${t.arriving ? "from" : "to"} ${t.destination}`;
 }
 
 function statusClass(status) {
   if (status === "Delayed") return "status-delayed";
+  if (status === "Arrived") return "status-arrived";
   if (status === "Timetabled") return "status-timetabled";
   if (status === "Cancelled") return "status-cancelled";
   return "status-on-time";
@@ -115,7 +123,7 @@ function renderSkeletonCards(container) {
   const status = document.createElement("p");
   status.className = "visually-hidden";
   status.setAttribute("role", "status");
-  status.textContent = "Loading departures…";
+  status.textContent = "Loading trains…";
   container.appendChild(status);
 
   SKELETON_DEST_WIDTHS.forEach((width) => {
@@ -137,7 +145,8 @@ function renderSkeletonCards(container) {
 }
 
 function sameRoute(a, b) {
-  return Boolean(a && b) && a.from === b.from && a.to === b.to;
+  return Boolean(a && b) && a.from === b.from && a.to === b.to
+    && Boolean(a.arrivals) === Boolean(b.arrivals);
 }
 
 function refreshViews() {
@@ -155,8 +164,10 @@ function renderNoRoute(container, isPip) {
         <rect x="5" y="3" width="14" height="13" rx="3"></rect><path d="M5 10h14M9 20l-2 2M15 20l2 2"></path>
       </svg>
     </div>
-    <p class="no-route-title">Where are you travelling?</p>
+    <p class="no-route-title"></p>
   `;
+  wrap.querySelector(".no-route-title").textContent =
+    arrivalsMode ? "Which station's arrivals?" : "Where are you travelling?";
   container.appendChild(wrap);
 }
 
@@ -177,7 +188,8 @@ function renderTrains(trains, container, isPip = false, errorMessage = null) {
   if (!trains || trains.length === 0) {
     const empty = document.createElement("p");
     empty.className = isPip ? "pip-empty" : "loading";
-    empty.textContent = errorMessage || "No upcoming departures.";
+    empty.textContent = errorMessage
+      || ((window.TrainTracker.dataRoute || {}).arrivals ? "No upcoming arrivals." : "No upcoming departures.");
     container.appendChild(empty);
     return;
   }
@@ -187,7 +199,7 @@ function renderTrains(trains, container, isPip = false, errorMessage = null) {
   if (shown.length === 0) {
     const empty = document.createElement("p");
     empty.className = isPip ? "pip-empty" : "loading";
-    empty.textContent = "No departures from the selected operators.";
+    empty.textContent = "No trains from the selected operators.";
     container.appendChild(empty);
     return;
   }
@@ -219,7 +231,14 @@ function renderTrains(trains, container, isPip = false, errorMessage = null) {
       card.dataset.uniqueIdentity = t.uniqueIdentity || "";
     }
     card.querySelector(".card-time").textContent = t.time;
-    card.querySelector(".card-dest").textContent = t.destination;
+    const destEl = card.querySelector(".card-dest");
+    destEl.textContent = t.destination;
+    if (t.arriving) {
+      const from = document.createElement("span");
+      from.className = "card-from";
+      from.textContent = "from ";
+      destEl.prepend(from);
+    }
     const platEl = card.querySelector(".card-plat");
     platEl.textContent = t.platformEstimated
       ? `Est. ${t.platform}`
@@ -355,7 +374,7 @@ const callingPointsInFlight = new Map();
 // the route's from/to stations, so another route's copy would be wrong.
 function callingPointsCacheKey(uniqueIdentity) {
   const route = window.TrainTracker.currentRoute || {};
-  return `${uniqueIdentity}|${route.from || ""}>${route.to || ""}`;
+  return `${uniqueIdentity}|${route.from || ""}>${route.to || ""}${route.arrivals ? "|arrival" : ""}`;
 }
 
 // Returns cached points if they're still fresh - or, with allowStale, any
@@ -737,7 +756,10 @@ function applyProgressLineColor(listEl, points, startIdx, atPlatform = false, la
       // the next stop until it's recorded there: a circle on that stop would
       // say it had arrived. A stop it's standing at (arrived, not yet left)
       // pins it there.
+      // RTT sometimes reports it approaching the next stop: then it's drawn
+      // nearly there.
       const MAX_UNRECORDED_PROGRESS = 0.5;
+      const APPROACHING_PROGRESS = 0.85;
       let reachedIdx = -1;
       let heldIdx = -1;
       points.forEach((p, i) => {
@@ -758,6 +780,8 @@ function applyProgressLineColor(listEl, points, startIdx, atPlatform = false, la
       }
       // Recorded further along than its forecasts suggest: start from there.
       if (reachedIdx > anchorIdx) anchorIdx = reachedIdx;
+      const approaching = heldIdx === -1 && reachedIdx !== -1 && nextIdx < points.length
+         && Boolean(points[nextIdx].approaching);
 
       // Dynamically find the exact center of the text row based on its physical height
       const getVisualY = (pt) => {
@@ -797,7 +821,9 @@ function applyProgressLineColor(listEl, points, startIdx, atPlatform = false, la
          if (anchorY !== null && nextY !== null) {
             const timeDiff = nextPt.mins - anchorPt.mins;
             // !(> 0) also catches a stop with no live time (NaN).
-            if (dueAtNext) {
+            if (approaching) {
+               dotY = anchorY + APPROACHING_PROGRESS * (nextY - anchorY);
+            } else if (dueAtNext) {
                dotY = anchorY + MAX_UNRECORDED_PROGRESS * (nextY - anchorY);
             } else if (anchorY === nextY || !(timeDiff > 0)) {
                dotY = anchorY;
@@ -903,7 +929,9 @@ function renderCallingPointsList(listEl, points, trainKeyStr = "") {
   const refreshProgressLine = () => {
     const train = liveTrain();
     const atPlatform = Boolean(train && train.atPlatform);
-    applyProgressLineColor(listEl, points, startIdx, atPlatform, atPlatform && train.status === "Delayed");
+    // The board's own station: where they get on, or (arrivals) get off.
+    const stationIdx = route.arrivals ? endIdx : startIdx;
+    applyProgressLineColor(listEl, points, stationIdx, atPlatform, atPlatform && train.status === "Delayed");
   };
 
   segments.forEach((seg) => {
@@ -931,6 +959,7 @@ async function loadCallingPoints(uniqueIdentity) {
   const request = (async () => {
     const route = window.TrainTracker.currentRoute || {};
     const query = new URLSearchParams({ from: route.from || "", to: route.to || "" });
+    if (route.arrivals) query.set("arrivals", "1");
     const res = await fetch(`/api/calling-points/${encodeURIComponent(uniqueIdentity)}?${query}`);
     const data = await res.json();
     if (!res.ok) {
@@ -1226,8 +1255,9 @@ const ROUTE_STORAGE_KEY = "train-tracker-route";
 function savedRoute() {
   try {
     const parsed = JSON.parse(localStorage.getItem(ROUTE_STORAGE_KEY) || "null");
-    // "to" is blank for every departure from a station.
-    return parsed && parsed.from ? parsed : null;
+    // "to" is blank for every departure from a station, and "from" for
+    // every arrival at one.
+    return parsed && (parsed.arrivals ? parsed.to : parsed.from) ? parsed : null;
   } catch (err) {
     return null;
   }
@@ -1235,7 +1265,7 @@ function savedRoute() {
 
 function saveRoute(route) {
   try {
-    localStorage.setItem(ROUTE_STORAGE_KEY, JSON.stringify({ from: route.from, to: route.to }));
+    localStorage.setItem(ROUTE_STORAGE_KEY, JSON.stringify(route));
   } catch (err) {
     console.warn("Couldn't save the route:", err);
   }
@@ -1384,30 +1414,32 @@ function sendDesktopNotification(train, prevDelay = 0) {
   let body;
 
   if (train.status === "Cancelled") {
-    title = `Cancelled — ${train.time} to ${train.destination}`;
+    title = `Cancelled — ${trainLabel(train)}`;
     body = "This train has been cancelled.";
   } else if (train.status === "Delayed") {
     const minutes = inferDelayMinutes(train);
-    title = `Delayed — ${train.time} to ${train.destination}`;
+    title = `Delayed — ${trainLabel(train)}`;
 
     if (minutes != null) {
     if (prevDelay > minutes && minutes > 0) {
       // Train made up time! (still running late)
-      title = `Earlier Expected — ${train.time} to ${train.destination}`;
+      title = `Earlier Expected — ${trainLabel(train)}`;
       body = `Delay reduced to ${minutes} min${minutes === 1 ? "" : "s"} (was ${prevDelay} mins)`;
     } else if (prevDelay > 0 && minutes > prevDelay) {
       // Delay increased
-      title = `Delayed — ${train.time} to ${train.destination}`;
+      title = `Delayed — ${trainLabel(train)}`;
       body = `Delay increased to ${minutes} min${minutes === 1 ? "" : "s"} (was ${prevDelay} mins)`;
     } else {
       // Initial delay notification (or 0 min fallback)
-      title = `Delayed — ${train.time} to ${train.destination}`;
+      title = `Delayed — ${trainLabel(train)}`;
       body = `Delayed by ${minutes} minute${minutes === 1 ? "" : "s"}`;
     }
   } else if (train.atPlatform) {
     body = "Still at the platform after its departure time";
   } else if (train.notReportedAt) {
-    body = `Not reported at ${train.notReportedAt} yet, so it can't leave at its expected time`;
+    body = `Not reported at ${train.notReportedAt} yet, so it can't ${train.arriving ? "arrive" : "leave"} at its expected time`;
+  } else if (train.arriving) {
+    body = "Not reported arriving after its expected time";
   } else {
     body = "Not reported leaving after its departure time";
   }
@@ -1416,7 +1448,7 @@ function sendDesktopNotification(train, prevDelay = 0) {
       body += ` · Platform ${train.platform}`;
     }
   } else {
-    title = `Back on time — ${train.time} to ${train.destination}`;
+    title = `Back on time — ${trainLabel(train)}`;
     body = "This train is now running on time.";
     if (train.platform && train.platform !== "—") {
       body += ` · Platform ${train.platform}`;
@@ -1441,15 +1473,15 @@ function sendPlatformNotification(train, prev, isConfirmationOnly) {
   let body;
 
   if (!hadPlatform) {
-    title = `Platform ${train.platform} — ${train.time} to ${train.destination}`;
+    title = `Platform ${train.platform} — ${trainLabel(train)}`;
     body = train.platformEstimated
       ? `Estimated platform: ${train.platform}`
       : `Platform confirmed: ${train.platform}`;
   } else if (isConfirmationOnly) {
-    title = `Platform Confirmed — ${train.time} to ${train.destination}`;
+    title = `Platform Confirmed — ${trainLabel(train)}`;
     body = `Platform ${train.platform} is now confirmed.`;
   } else {
-    title = `Platform Changed — ${train.time} to ${train.destination}`;
+    title = `Platform Changed — ${trainLabel(train)}`;
     body = `Now ${train.platformEstimated ? "estimated" : "confirmed"} platform ${train.platform} (was ${prev.platform}).`;
   }
 
@@ -1479,12 +1511,18 @@ function showNotification(title, body, tag) {
 
 // The watched train has pulled in (or is standing) at the platform.
 function sendAtPlatformNotification(train, prev) {
+  if (train.arriving) {
+    const known = train.platform && train.platform !== "—";
+    showNotification(`Arrived — ${trainLabel(train)}`,
+      known ? `At platform ${train.platform}.` : "The train has arrived.", `train-${trainKey(train)}`);
+    return;
+  }
   const prevPlatform = prev && prev.platform && prev.platform !== "—" ? prev.platform : null;
   const moved = prevPlatform && prevPlatform !== train.platform ? ` (changed from ${prevPlatform})` : "";
   // The title already gives the departure time, so no times here.
   const late = train.status === "Delayed" ? ", running late" : "";
   const body = `Your train is at platform ${train.platform}${moved}${late}.`;
-  showNotification(`At platform — ${train.time} to ${train.destination}`, body, `train-${trainKey(train)}`);
+  showNotification(`At platform — ${trainLabel(train)}`, body, `train-${trainKey(train)}`);
 }
 
 // The watched train is still at the platform after it should have left, or
@@ -1493,8 +1531,8 @@ function sendHeldNotification(train) {
   const where = train.platform && train.platform !== "—" ? `platform ${train.platform}` : "the platform";
   const body = train.atPlatform
     ? `Still at ${where} after its ${train.time} departure time`
-    : `Held at ${train.heldAt}, so it can't leave at its expected time`;
-  showNotification(`Delayed — ${train.time} to ${train.destination}`, body, `train-${trainKey(train)}`);
+    : `Held at ${train.heldAt}, so it can't ${train.arriving ? "arrive" : "leave"} at its expected time`;
+  showNotification(`Delayed — ${trainLabel(train)}`, body, `train-${trainKey(train)}`);
 }
 
 // A later train now arrives before the watched one.
@@ -1505,6 +1543,12 @@ function sendFasterTrainNotification(watched, faster) {
     `Gets to ${to} at ${arrivalClock(faster)}, before your ${watched.time} (${arrivalClock(watched)})${platformSuffix(faster)}`,
     `train-faster-${trainKey(watched)}`
   );
+}
+
+// At the board's station: standing at the platform or, on an arrivals board,
+// recorded as arrived.
+function isHere(t) {
+  return t.arriving ? t.status === "Arrived" : Boolean(t.atPlatform);
 }
 
 // Standing somewhere - at the boarding platform, or at an earlier stop
@@ -1552,7 +1596,7 @@ function notifySnapshot(t, trainList, overrides = {}) {
     delayMinutes: inferDelayMinutes(t) || 0,
     platform: t.platform,
     platformEstimated: t.platformEstimated,
-    atPlatform: Boolean(t.atPlatform),
+    atPlatform: isHere(t),
     heldNotified: isHeldAtPlatform(t),
     fasterAlerted: faster ? [trainKey(faster)] : [],
     ...overrides,
@@ -1577,7 +1621,7 @@ function checkWatchedTrains(trainList) {
     // both if it's already late when it pulls in). Both stay "sent" until
     // the train leaves the platform.
     const held = isHeldAtPlatform(t);
-    const arrivedAtPlatform = Boolean(t.atPlatform) && !prev.atPlatform;
+    const arrivedAtPlatform = isHere(t) && !prev.atPlatform;
     // Kept while it moves from held up the line to standing at the platform,
     // so pulling in late doesn't alert as a second hold.
     const heldNotified = isStanding(t) && (prev.heldNotified || held);
@@ -1660,7 +1704,7 @@ function checkWatchedTrains(trainList) {
     const base = alerted ? notifySnapshot(t, trainList, { delayMinutes: currentDelay }) : prev;
     notifyMemory.set(idKey, {
       ...base,
-      atPlatform: Boolean(t.atPlatform),
+      atPlatform: isHere(t),
       heldNotified,
       fasterAlerted: shouldNotifyFaster ? [...fasterAlerted, fasterKey] : fasterAlerted,
     });
@@ -2006,7 +2050,7 @@ if (filterWrap && operatorFilterBtn && operatorMenu) {
 
   // Each route has its own filter.
   socket.on("route_updated", (route) => {
-    const key = `${(route && route.from) || ""}>${(route && route.to) || ""}`;
+    const key = `${(route && route.from) || ""}>${(route && route.to) || ""}${route && route.arrivals ? ">arrivals" : ""}`;
     if (key === operatorRouteKey) return;
     operatorRouteKey = key;
     const saved = readOperatorFilterStore()[key];
@@ -2023,6 +2067,8 @@ if (filterWrap && operatorFilterBtn && operatorMenu) {
 
 // --- Station autocomplete + live from/to route selection ---
 let allStops = [];
+// Whether the form (and so the next board) is for arrivals.
+let arrivalsMode = false;
 
 // Offered when someone clicks into an empty From or To box, so a first
 // visit can start with one tap. Names here are a fallback: the station
@@ -2136,6 +2182,7 @@ function setupAutocomplete(inputId, codeInputId, listId, renderEmpty = null) {
 // Popular routes, while both boxes are still empty. Picking one fills in
 // both stations and shows its departures straight away.
 function renderPopularRoutes(list) {
+  if (arrivalsMode) return false;
   if (fromField.input.value.trim() || toField.input.value.trim()) return false;
   const heading = document.createElement("li");
   heading.className = "suggestions-heading";
@@ -2176,6 +2223,46 @@ document.getElementById("swap-btn").addEventListener("click", () => {
   toField.codeInput.value = fromCode;
 });
 
+// --- Departures / Arrivals ---
+// The first box is always the board's own station: "From" for departures,
+// "Arriving at" for arrivals. The second is the other end of the journey,
+// and can be left blank for anywhere.
+const boardToggle = document.getElementById("board-toggle");
+
+function setArrivalsMode(on) {
+  arrivalsMode = on;
+  boardToggle.querySelectorAll("button").forEach((btn) => {
+    btn.setAttribute("aria-pressed", String((btn.dataset.board === "arr") === on));
+  });
+  document.getElementById("from-label").textContent = on ? "Arriving at" : "From";
+  document.getElementById("to-label").textContent = on ? "From" : "To";
+  document.getElementById("update-btn").textContent = on ? "Show arrivals" : "Show departures";
+  // The switch itself turns the board round, so there's nothing to swap.
+  document.getElementById("swap-btn").classList.toggle("hidden", on);
+}
+
+// Turns the form round for the other board. With both ends filled in the
+// boxes swap, so York to Leeds is still York to Leeds, seen arriving. With
+// just the one station it stays put: York's departures become its arrivals.
+function flipBoard() {
+  if (toField.codeInput.value) {
+    ["input", "codeInput"].forEach((part) => {
+      [fromField[part].value, toField[part].value] = [toField[part].value, fromField[part].value];
+    });
+  }
+  setArrivalsMode(!arrivalsMode);
+}
+
+// Shows the other board straight away, if there's a station to show.
+boardToggle.addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-board]");
+  if (!btn || (btn.dataset.board === "arr") === arrivalsMode) return;
+  flipBoard();
+  routeError.classList.add("hidden");
+  if (fromField.codeInput.value) routeForm.requestSubmit();
+  else refreshViews();
+});
+
 const routeForm = document.getElementById("route-form");
 const routeError = document.getElementById("route-error");
 const routeSubtitle = document.getElementById("route-subtitle");
@@ -2184,34 +2271,44 @@ routeForm.addEventListener("submit", (e) => {
   e.preventDefault();
   routeError.classList.add("hidden");
 
-  const fromCode = fromField.codeInput.value;
-  const toCode = toField.codeInput.value;
+  const station = { code: fromField.codeInput.value, name: fromField.input.value };
+  const other = { code: toField.codeInput.value, name: toField.input.value };
 
-  // To can be left blank, for every departure from the From station - but
-  // something typed there and not picked is a mistake, not a blank.
-  const toUnpicked = !toCode && toField.input.value.trim();
-  if (!fromCode || toUnpicked) {
-    routeError.textContent = toUnpicked
-      ? "Pick a To station from the suggestions, or clear it to see all departures."
-      : "Pick a From station from the suggestions.";
+  // The second box can be left blank, for anywhere - but something typed
+  // there and not picked is a mistake, not a blank.
+  const otherUnpicked = !other.code && other.name.trim();
+  if (!station.code || otherUnpicked) {
+    const label = (id) => document.getElementById(id).textContent;
+    routeError.textContent = otherUnpicked
+      ? `Pick a "${label("to-label")}" station from the suggestions, or clear it to see all ${arrivalsMode ? "arrivals" : "departures"}.`
+      : `Pick a "${label("from-label")}" station from the suggestions.`;
     routeError.classList.remove("hidden");
     return;
   }
-  if (fromCode === toCode) {
-    routeError.textContent = "From and To can't be the same station.";
+  if (station.code === other.code) {
+    routeError.textContent = "Those are the same station. Pick two different ones.";
     routeError.classList.remove("hidden");
     return;
   }
 
+  const [from, to] = arrivalsMode ? [other, station] : [station, other];
+  const route = routeCodesOf({ from: from.code, to: to.code, arrivals: arrivalsMode });
   socket.emit("set_route", {
-    from: fromCode,
-    to: toCode,
-    fromDescription: fromField.input.value,
-    toDescription: toCode ? toField.input.value : "",
+    ...route,
+    fromDescription: from.code ? from.name : "",
+    toDescription: to.code ? to.name : "",
   });
-  window.TrainTracker.pendingRoute = { from: fromCode, to: toCode };
+  window.TrainTracker.pendingRoute = route;
   refreshViews();
 });
+
+// Just the parts that say which board it is, as the server sends them back
+// with every update.
+function routeCodesOf(route) {
+  const codes = { from: route.from || "", to: route.to || "" };
+  if (route.arrivals) codes.arrivals = true;
+  return codes;
+}
 
 socket.on("no_route", () => {
   // First visit, or the remembered route is no longer valid: start blank.
@@ -2236,7 +2333,7 @@ socket.on("route_updated", (route) => {
   // route change): show the skeleton until its departures arrive, unless
   // the departures already on screen are this route's (e.g. a reconnect).
   const tracker = window.TrainTracker;
-  const routeCodes = { from: route.from, to: route.to };
+  const routeCodes = routeCodesOf(route);
   if (!tracker.dataRoute || !sameRoute(tracker.dataRoute, routeCodes)) {
     tracker.pendingRoute = routeCodes;
     refreshViews();
@@ -2245,10 +2342,10 @@ socket.on("route_updated", (route) => {
 
   const fromDesc = route.from_description || route.from;
   const toDesc = route.to_description || route.to;
-  routeSubtitle.textContent = route.to ? `${fromDesc} → ${toDesc}` : `All departures from ${fromDesc}`;
+  routeSubtitle.textContent = [fromDesc, toDesc].filter(Boolean).join(" → ");
+  setArrivalsMode(Boolean(route.arrivals));
   window.TrainTracker.currentRoute = {
-    from: route.from,
-    to: route.to,
+    ...routeCodes,
     fromDescription: fromDesc,
     toDescription: toDesc,
   };
@@ -2256,18 +2353,22 @@ socket.on("route_updated", (route) => {
   // Keep the form showing the route on the board - but don't stomp on a
   // field the user is typing a new search into, or what they were about to
   // select would be wiped out.
-  if (document.activeElement !== fromField.input) {
-    if (route.from_description) fromField.input.value = route.from_description;
-    if (route.from) fromField.codeInput.value = route.from;
-  }
-  if (document.activeElement !== toField.input) {
-    if (route.to_description || !route.to) toField.input.value = route.to_description || "";
-    toField.codeInput.value = route.to || "";
-  }
+  const show = (field, code, name) => {
+    if (document.activeElement === field.input) return;
+    if (name || !code) field.input.value = name || "";
+    field.codeInput.value = code || "";
+  };
+  const ends = [[route.from, route.from_description], [route.to, route.to_description]];
+  if (route.arrivals) ends.reverse();
+  show(fromField, ...ends[0]);
+  show(toField, ...ends[1]);
 });
 
 socket.on("route_error", (err) => {
-  window.TrainTracker.pendingRoute = null;
+  const tracker = window.TrainTracker;
+  tracker.pendingRoute = null;
+  // Back to the board still on screen.
+  if (tracker.dataRoute && Boolean(tracker.dataRoute.arrivals) !== arrivalsMode) flipBoard();
   refreshViews();
   routeError.textContent = (err && err.message) || "Couldn't update the route.";
   routeError.classList.remove("hidden");

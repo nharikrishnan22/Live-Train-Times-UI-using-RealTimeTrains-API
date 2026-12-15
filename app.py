@@ -123,6 +123,9 @@ RTT_DETAILED = os.getenv("RTT_DETAILED", "true").lower() == "true"
 # that left on time can show "at platform" for a minute or two - without
 # this it would flash "Delayed" and send a false held alert.
 HELD_GRACE_MINUTES = 2
+# How long a train stays on an arrivals board after arriving, so someone
+# meeting it can see that it's in and where.
+ARRIVED_KEEP_MINUTES = 3
 RTT_STOPS_URL = os.getenv("RTT_STOPS_URL", f"{RTT_BASE_URL}/data/stops")
 
 # RTT answers HTTP 429 when we've asked too often, with a Retry-After header
@@ -196,6 +199,7 @@ def _lateness_minutes(block):
 
 
 TIMETABLED = "Timetabled"
+ARRIVED = "Arrived"
 LIVE_TIME_FIELDS = ("realtimeForecast", "realtimeActual",
                     "realtimeAdvertisedLateness", "realtimeInternalLateness")
 
@@ -213,8 +217,12 @@ def has_live_data(temporal_data):
     return False
 
 
-def normalize_service_to_train(service, train_id):
+def normalize_service_to_train(service, train_id, arriving=False):
     """Convert an RTT location service into the existing train payload shape.
+
+    For an arrivals board (arriving) the times are its arrival here and
+    "destination" holds where it has come from. One that's here reads
+    "Arrived".
 
     A rail replacement bus with no live data here is "timetableOnly": RTT
     has nothing on where it is, so it shows "Timetabled" rather than being
@@ -227,7 +235,7 @@ def normalize_service_to_train(service, train_id):
     # services that terminate at this location.
     departure_block = temporal_data.get("departure")
     arrival_block = temporal_data.get("arrival")
-    primary_block = departure_block if isinstance(departure_block, dict) else arrival_block
+    primary_block = departure_block if isinstance(departure_block, dict) and not arriving else arrival_block
 
     scheduled_dt = None
     forecast_dt = None
@@ -261,7 +269,7 @@ def normalize_service_to_train(service, train_id):
         # Prefer the departure's figure; if the departure has no live data
         # at all, a late arrival here means a late departure too.
         lateness_blocks = [primary_block]
-        if primary_block is departure_block:
+        if primary_block is departure_block and not arriving:
             lateness_blocks.append(arrival_block)
         for block in lateness_blocks:
             lateness = _lateness_minutes(block)
@@ -273,9 +281,15 @@ def normalize_service_to_train(service, train_id):
     mode = (schedule_metadata.get("modeType") or "TRAIN").upper()
     timetable_only = mode == "BUS" and not has_live_data(temporal_data)
 
+    at_platform = temporal_data.get("status") == "AT_PLATFORM"
+    arrived_dt = parse_datetime((primary_block or {}).get("realtimeActual")) if arriving else None
+
     if is_cancelled:
         status = "Cancelled"
         expected = "Cancelled"
+    elif arriving and (arrived_dt or at_platform):
+        status = ARRIVED
+        expected = f"{ARRIVED} {arrived_dt.strftime('%H:%M')}" if arrived_dt else ARRIVED
     elif timetable_only:
         status = TIMETABLED
         expected = TIMETABLED
@@ -286,13 +300,11 @@ def normalize_service_to_train(service, train_id):
         status = "On time"
         expected = "On time"
 
-    destination = ""
-    for segment in service.get("destination", []) or []:
-        location = segment.get("location", {}) or {}
-        description = location.get("description")
-        if description:
-            destination = description
-            break
+    ends = [(segment.get("location") or {}).get("description")
+            for segment in service.get("origin" if arriving else "destination") or []]
+    ends = [name for name in ends if name]
+    # A train that joined up on the way has come from more than one place.
+    destination = " & ".join(ends) if arriving else (ends[0] if ends else "")
 
     location_metadata = service.get("locationMetadata", {}) or {}
     platform_metadata = location_metadata.get("platform", {}) or {}
@@ -337,6 +349,7 @@ def normalize_service_to_train(service, train_id):
         "expected": expected,
         "mode": mode,
         "timetableOnly": timetable_only,
+        "arriving": arriving,
         "operatorCode": operator_code,
         "operatorName": operator_name,
         "uniqueIdentity": unique_identity,
@@ -346,7 +359,7 @@ def normalize_service_to_train(service, train_id):
         # boarding station. Public (no underscore) because the calling-points
         # panel uses it to show the train's position before it departs; also
         # keeps late trains on the board - see is_still_on_board().
-        "atPlatform": temporal_data.get("status") == "AT_PLATFORM",
+        "atPlatform": at_platform,
     }
 
 
@@ -374,16 +387,19 @@ def strip_namespace_prefix(code):
 
 def build_rtt_params(route, now=None):
     """Build RTT query params for a from/to route, or for every departure
-    from a station if "to" is blank."""
+    from a station if "to" is blank. An arrivals board asks about the "to"
+    station instead, for trains from anywhere if "from" is blank."""
     if now is None:
         now = datetime.now()
 
+    arrivals = bool(route.get("arrivals"))
+    station, other = (route["to"], route.get("from")) if arrivals else (route["from"], route.get("to"))
     params = {
-        "code": strip_namespace_prefix(route["from"]),
+        "code": strip_namespace_prefix(station),
         "timeWindow": str(RTT_TIME_WINDOW),
     }
-    if route.get("to"):
-        params["filterTo"] = strip_namespace_prefix(route["to"])
+    if other:
+        params["filterFrom" if arrivals else "filterTo"] = strip_namespace_prefix(other)
 
     if RTT_TIME_FROM:
         params["timeFrom"] = RTT_TIME_FROM
@@ -630,6 +646,9 @@ def normalize_calling_point(location, now, current_short_codes=None, to_short_co
         # go stale while a train is held, so the panel places the train by
         # these rather than letting it run on by its forecast times.
         "atPlatform": temporal_data.get("status") == "AT_PLATFORM",
+        # RTT has seen it close to this stop, so the panel can show it nearly
+        # there rather than just somewhere on the way.
+        "approaching": temporal_data.get("status") in ("APPROACHING", "ARRIVING"),
         "hasArrived": bool(arrival_block and arrival_block.get("realtimeActual")),
         "canAlight": call_allows(temporal_data, ALIGHTING_CALL_TYPES),
         "_scheduled_dt": scheduled_dt,
@@ -887,7 +906,7 @@ def _held_up_the_line(points, boarding_idx):
     return waiting if waiting["index"] <= last_useful else None
 
 
-def journey_arrival(unique_identity, from_code, to_code, timetable_only=False):
+def journey_arrival(unique_identity, from_code, to_code, timetable_only=False, arriving=False):
     """Arrival details at to_code for one service boarded at from_code:
     {"arrival", "arrivalScheduled", "stopsBetween"}, or None if the service
     doesn't reach to_code after boarding (or is cancelled there). Has
@@ -898,8 +917,10 @@ def journey_arrival(unique_identity, from_code, to_code, timetable_only=False):
     fetch_calling_points.
 
     With no to_code (every departure from from_code) there's no arrival,
-    just "leftBoarding", or "waitingAt" if it's still to get here."""
-    key = (unique_identity, from_code, to_code, timetable_only)
+    just "leftBoarding", or "waitingAt" if it's still to get here. arriving
+    is the same for an arrivals board, where from_code is the station it's
+    arriving at and its time there is its arrival."""
+    key = (unique_identity, from_code, to_code, timetable_only, arriving)
     now = datetime.now()
     with _journey_cache_lock:
         cached = _journey_cache.get(key)
@@ -920,10 +941,11 @@ def journey_arrival(unique_identity, from_code, to_code, timetable_only=False):
 
     # RTT never records a timetable-only bus, so it isn't held.
     held = None if timetable_only else _held_up_the_line(points, boarding_idx)
-    waiting = {
-        "waitingAt": held,
-        "heldRunToBoarding": _minutes_between(held["time"], points[boarding_idx]["time"]),
-    } if held else {}
+    waiting = {}
+    if held:
+        here = points[boarding_idx]
+        here_time = (here.get("arrivalTime") if arriving else None) or here["time"]
+        waiting = {"waitingAt": held, "heldRunToBoarding": _minutes_between(held["time"], here_time)}
 
     result = None
     if boarding_idx is not None and any(_reached(p) for p in points[boarding_idx + 1:]):
@@ -989,7 +1011,7 @@ def apply_held_up_the_line(train, info, departs, arrives):
     return max(arrives, now + timedelta(minutes=info["heldRunToArrival"]))
 
 
-def add_journey_arrivals(train_list, from_code, to_code):
+def add_journey_arrivals(train_list, from_code, to_code, arriving=False):
     """Adds arrival, arrivalScheduled, stopsBetween, journeyMinutes and
     arrivalSort (a sortable "YYYY-MM-DDTHH:MM" string) to each train, or
     None for each if unknown, plus heldAt and notReportedAt (see
@@ -998,15 +1020,17 @@ def add_journey_arrivals(train_list, from_code, to_code):
     beyond from_code have left, and trains you can't get off at to_code are
     no use, so both come off the list (in place).
     With no to_code there are no arrivals, but trains that have left or are
-    held up are still caught."""
+    held up are still caught. arriving is for an arrivals board, with
+    from_code the station they're arriving at (see journey_arrival)."""
     def lookup(train):
         # Cancelled trains are looked up too, so they leave the board when
         # they can't be boarded or got off at, like any other train.
-        if not train.get("uniqueIdentity"):
+        # One that has arrived has nothing left to find out.
+        if not train.get("uniqueIdentity") or train.get("status") == ARRIVED:
             return None
         try:
             return journey_arrival(train["uniqueIdentity"], from_code, to_code,
-                                   timetable_only=bool(train.get("timetableOnly")))
+                                   timetable_only=bool(train.get("timetableOnly")), arriving=arriving)
         except Exception as exc:
             log.warning("[journey] %s arrival lookup failed: %s", train.get("uniqueIdentity"), exc)
             return None
@@ -1065,6 +1089,8 @@ def with_journey_arrivals(train_list, route):
     """add_journey_arrivals() for a route's board.
     Kept out of fetch_and_normalize_trains() so the board itself never waits
     on, or fails because of, the extra per-train lookups."""
+    if route.get("arrivals"):
+        return add_journey_arrivals(train_list, route.get("to"), "", arriving=True)
     return add_journey_arrivals(train_list, route.get("from"), route.get("to"))
 
 
@@ -1130,6 +1156,23 @@ def can_board(service):
     return call_allows(temporal_data, BOARDING_CALL_TYPES)
 
 
+def can_alight(service):
+    """Whether this service arrives at the board's station and passengers can
+    get off there (for an arrivals board, so not one that starts there)."""
+    temporal_data = service.get("temporalData") or {}
+    return isinstance(temporal_data.get("arrival"), dict) and call_allows(temporal_data, ALIGHTING_CALL_TYPES)
+
+
+def arrived_and_gone(service, now):
+    """Whether a train is done with on an arrivals board: ARRIVED_KEEP_MINUTES
+    after arriving, or recorded leaving with no arrival recorded."""
+    temporal_data = service.get("temporalData") or {}
+    arrived = parse_datetime((temporal_data.get("arrival") or {}).get("realtimeActual"))
+    if arrived:
+        return arrived + timedelta(minutes=ARRIVED_KEEP_MINUTES) <= _comparable_now(arrived, now)
+    return has_departed(service)
+
+
 def _board_now():
     """The board's notion of "now" - a seam so tests can pin the clock."""
     return datetime.now()
@@ -1162,7 +1205,7 @@ def mark_overdue(train, now):
     it comes off the board at its time instead (see is_still_on_board)."""
     if train.get("timetableOnly"):
         return train
-    if train["status"] != "Cancelled" and _expected_departure_passed(train, now, HELD_GRACE_MINUTES):
+    if train["status"] not in ("Cancelled", ARRIVED) and _expected_departure_passed(train, now, HELD_GRACE_MINUTES):
         train["status"] = "Delayed"
         train["expected"] = "Delayed"
         train["_overdue"] = True
@@ -1185,8 +1228,12 @@ def is_still_on_board(train, now):
 
 def fetch_and_normalize_trains(route=None):
     now = _board_now()
-    services = [s for s in fetch_rtt_services(route) if not has_departed(s) and can_board(s)]
-    candidates = [normalize_service_to_train(service, 0) for service in services]
+    arriving = bool(route and route.get("arrivals"))
+    if arriving:
+        services = [s for s in fetch_rtt_services(route) if can_alight(s) and not arrived_and_gone(s, now)]
+    else:
+        services = [s for s in fetch_rtt_services(route) if not has_departed(s) and can_board(s)]
+    candidates = [normalize_service_to_train(service, 0, arriving) for service in services]
     # Filter before taking the first ones, so gone trains don't use up slots.
     candidates = [mark_overdue(t, now) for t in candidates if is_still_on_board(t, now)]
     candidates.sort(key=lambda t: t["_scheduled_dt"])
@@ -1194,7 +1241,7 @@ def fetch_and_normalize_trains(route=None):
     for idx, train in enumerate(normalized):
         train["id"] = idx + 1
     for train in normalized:
-        if train["status"] == "Cancelled" and train.get("uniqueIdentity"):
+        if train["status"] == "Cancelled" and train.get("uniqueIdentity") and not arriving:
             try:
                 train["destination"] = scheduled_service_destination(train["uniqueIdentity"])
             except Exception:
@@ -1227,15 +1274,23 @@ SLOW_REFRESH_SECONDS = 20
 
 def route_codes(route):
     """The from/to codes a board of trains belongs to ("to" is "" for every
-    departure from a station), sent with every
+    departure from a station; "arrivals" is only there for an arrivals board,
+    where "from" may be "" instead), sent with every
     train_update so the page can tell a new route's departures from a slower
     refresh of the old one that lands after the switch."""
-    return {"from": route.get("from"), "to": route.get("to") or ""}
+    codes = {"from": route.get("from") or "", "to": route.get("to") or ""}
+    if route.get("arrivals"):
+        codes["arrivals"] = True
+    return codes
 
 
 def route_room(route):
     """The Socket.IO room for everyone watching one route."""
-    return f"route:{route['from']}>{route['to']}"
+    return _key_room(board_key(route))
+
+
+def _key_room(key):
+    return f"route:{'>'.join(key)}"
 
 
 class Board:
@@ -1303,7 +1358,7 @@ class Board:
         the Retry-After instead of the usual interval. Returns None when a
         refresh of this route was already running.
         """
-        name = f"{self.route['from']}>{self.route['to']}"
+        name = ">".join(board_key(self.route))
         with self.lock:
             started = time.monotonic()
             if self.refreshing(started):
@@ -1362,7 +1417,8 @@ viewer_routes = {}
 
 
 def board_key(route):
-    return (route["from"], route["to"])
+    key = (route["from"], route["to"])
+    return key + ("arrivals",) if route.get("arrivals") else key
 
 
 def get_board(route, create=True):
@@ -1406,7 +1462,7 @@ def watch_route(sid, route):
                 old.viewers.discard(sid)
                 if not old.viewers:
                     old.idle_since = time.monotonic()
-                leave_room(f"route:{old_key[0]}>{old_key[1]}", sid=sid)
+                leave_room(_key_room(old_key), sid=sid)
         viewer_routes[sid] = board_key(route)
         board.viewers.add(sid)
         board.idle_since = None
@@ -1569,18 +1625,33 @@ def _route_from_args():
     return [c if re.fullmatch(r"[A-Z0-9]{2,8}", c) else None for c in codes]
 
 
-def is_timetable_only_on_board(unique_identity, from_code, to_code):
+def is_timetable_only_on_board(unique_identity, from_code, to_code, arrivals=False):
     """Whether the board for from_code > to_code has this service as a
     timetable-only bus. Taken from the server's own board rather than
     anything the page sends; False if that route isn't live."""
-    if not from_code:
+    if not (to_code if arrivals else from_code):
         return False
-    board = get_board({"from": from_code, "to": to_code or ""}, create=False)
+    board = get_board({"from": from_code or "", "to": to_code or "", "arrivals": arrivals}, create=False)
     if board is None:
         return False
     with board.lock:
         return any(t.get("uniqueIdentity") == unique_identity and t.get("timetableOnly")
                    for t in board.trains)
+
+
+def show_arrival_here(points):
+    """For an arrivals board: the board's own station shows when the train
+    arrives, as its card does, rather than when it leaves again. Updates
+    points in place."""
+    for point in points:
+        if point.get("isToStation") and point.get("arrivalTime"):
+            live = point.get("arrivalLiveTime")
+            point["time"] = point["arrivalTime"]
+            if point.get("status") != "cancelled":
+                point["liveTime"] = live
+                point["expected"] = live or "On time"
+                point["actual"] = live if point.get("hasArrived") else None
+    return points
 
 
 @app.route("/api/calling-points/<path:unique_identity>")
@@ -1595,13 +1666,17 @@ def api_calling_points(unique_identity):
         response.headers["Retry-After"] = "10"
         return response, 429
     from_code, to_code = _route_from_args()
+    arrivals = request.args.get("arrivals") == "1"
     try:
         points = fetch_calling_points(
             unique_identity,
             current_short_codes=[from_code] if from_code else None,
             to_short_codes=[to_code] if to_code else None,
-            timetable_only=is_timetable_only_on_board(unique_identity, from_code, to_code),
+            timetable_only=is_timetable_only_on_board(
+                unique_identity, from_code, to_code, arrivals=arrivals),
         )
+        if arrivals:
+            show_arrival_here(points)
     except RttRateLimitedError as exc:
         log.warning("[calling-points] %s failed: %s", unique_identity, exc)
         # Rounded up so the page never counts down to zero before RTT will
@@ -1618,31 +1693,35 @@ def api_calling_points(unique_identity):
 
 def _clean_route(data):
     """Validated from/to codes and descriptions from a browser, or an error
-    message to show it. "to" may be blank, for every departure from "from"."""
+    message to show it. "to" may be blank, for every departure from "from" -
+    or, for an arrivals board, "from", for every arrival at "to"."""
     data = data if isinstance(data, dict) else {}
     from_code = strip_namespace_prefix(str(data.get("from") or "").strip()).upper()
     to_code = strip_namespace_prefix(str(data.get("to") or "").strip()).upper()
 
-    if not from_code:
-        return None, "A from station is required."
+    arrivals = data.get("arrivals") is True
+    if not (to_code if arrivals else from_code):
+        return None, "A station is required."
     if from_code == to_code:
-        return None, "From and to can't be the same station."
+        return None, "Those are the same station - please pick two different ones."
 
     route = {"from": from_code, "to": to_code}
+    if arrivals:
+        route["arrivals"] = True
     # Validate against the known station list when we have one; if the list
     # is temporarily unavailable, fail open (to anything shaped like a
     # station code) rather than blocking every route change on it.
     stops = get_stops()
     if stops:
         by_code = {s["shortCode"].upper(): s["description"] for s in stops}
-        if from_code not in by_code or (to_code and to_code not in by_code):
+        if any(code and code not in by_code for code in (from_code, to_code)):
             return None, "Unrecognised station - please pick one from the suggestions."
-        route["from_description"] = by_code[from_code]
+        route["from_description"] = by_code[from_code] if from_code else None
         route["to_description"] = by_code[to_code] if to_code else None
     elif not all(re.fullmatch(r"[A-Z0-9]{2,8}", c) for c in (from_code, to_code) if c):
         return None, "Unrecognised station - please pick one from the suggestions."
     else:
-        route["from_description"] = str(data.get("fromDescription") or "")[:100] or None
+        route["from_description"] = (str(data.get("fromDescription") or "")[:100] or None) if from_code else None
         route["to_description"] = (str(data.get("toDescription") or "")[:100] or None) if to_code else None
     return route, None
 

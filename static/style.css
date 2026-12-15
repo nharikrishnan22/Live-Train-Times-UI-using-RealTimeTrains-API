@@ -210,6 +210,41 @@ body {
   padding: 0 16px;
 }
 
+/* Departures / Arrivals switch */
+.board-toggle {
+  display: flex;
+  width: max-content;
+  margin: 0 auto 14px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+}
+
+.board-toggle button {
+  border: none;
+  background: none;
+  border-radius: 999px;
+  padding: 0 22px;
+  height: 38px;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.board-toggle button[aria-pressed="true"] {
+  background: var(--navy);
+  color: #fff;
+}
+
+.board-toggle button:focus-visible {
+  outline: 2px solid var(--mint);
+  outline-offset: 2px;
+}
+
 .route-form {
   display: flex;
   align-items: flex-end;
@@ -748,6 +783,12 @@ body {
   margin-top: 1px;
 }
 
+/* "from " before where an arriving train has come from */
+.card-from {
+  font-weight: 500;
+  color: var(--text-dim);
+}
+
 .card-plat {
   font-size: 12px;
   color: var(--text-dim);
@@ -859,7 +900,9 @@ body {
   color: var(--red);
 }
 
-/* A bus with no live data: neither on time nor late, just the timetable. */
+/* A bus with no live data: neither on time nor late, just the timetable.
+   And a train that's in: nothing left to be late for. */
+.status-arrived,
 .status-timetabled {
   background: var(--border);
   color: var(--text-dim);

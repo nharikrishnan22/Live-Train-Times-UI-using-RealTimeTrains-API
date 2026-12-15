@@ -130,6 +130,29 @@ class RouteBoardTests(unittest.TestCase):
         self.assertEqual(self.fetches, [("YRK", "LDS"), ("YRK", "")])
         client.disconnect(), back.disconnect()
 
+    def test_arrivals_are_a_board_of_their_own(self):
+        departures = self.connect({"from": "YRK", "to": "LDS"})
+        arrivals = self.connect({"from": "YRK", "to": "LDS", "arrivals": True})
+        received = arrivals.get_received()
+        [route] = [m["args"][0] for m in received if m["name"] == "route_updated"]
+        self.assertTrue(route["arrivals"])
+        [update] = [m["args"][0] for m in received if m["name"] == "train_update"]
+        self.assertEqual(update["route"], {"from": "YRK", "to": "LDS", "arrivals": True})
+        self.assertEqual(len(app.boards), 2)
+        departures.get_received()
+        app.boards[("YRK", "LDS", "arrivals")].refresh()
+        self.assertEqual(events(departures, "train_update"), [])
+        self.assertEqual(len(events(arrivals, "train_update")), 1)
+        departures.disconnect(), arrivals.disconnect()
+
+    def test_arrivals_need_the_station_they_arrive_at(self):
+        client = self.connect({"from": "", "to": "YRK", "arrivals": True})
+        [route] = events(client, "route_updated")
+        self.assertEqual((route["from"], route["from_description"], route["to_description"]), ("", None, "York"))
+        client.emit("set_route", {"from": "YRK", "to": "", "arrivals": True})
+        self.assertEqual(len(events(client, "route_error")), 1)
+        client.disconnect()
+
     def test_number_of_live_routes_is_capped(self):
         with patch.object(app, "MAX_ACTIVE_ROUTES", 1):
             me = self.connect({"from": "YRK", "to": "LDS"})
