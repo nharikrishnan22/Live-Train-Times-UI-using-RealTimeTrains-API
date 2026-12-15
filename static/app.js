@@ -365,9 +365,9 @@ let showStops = readShowStops();
 
 function readShowStops() {
   try {
-    return localStorage.getItem(STOPS_STORAGE_KEY) !== "off";
+    return localStorage.getItem(STOPS_STORAGE_KEY) === "on";
   } catch (err) {
-    return true;
+    return false;
   }
 }
 
@@ -1873,7 +1873,7 @@ function renderSortToggle() {
 
 // --- Stops on / off ---
 // Whether trains have the arrow that opens their stops. One personal setting
-// for every board, on unless it's been switched off.
+// for every board, off until it's switched on.
 const stopsSwitch = document.getElementById("stops-switch");
 
 function setShowStops(on) {

@@ -21,7 +21,7 @@ mini player to keep your trains floating above your other windows.
 *   **Arrivals:** Switch to *Arrivals* to see trains due at a station, from anywhere or from one station you pick.
 *   **Recent Searches:** Click into *From* to go back to one of your last three journeys or last three stations, or into *Arriving at* for your last three arrivals stations.
 *   **All Departures:** Leave *To* blank to see every departure from a station, wherever they're going.
-*   **Stops:** Click to expand a train card and see every stop with predicted arrival times, or turn the *Stops* switch off to hide them.
+*   **Stops:** Turn on the *Stops* switch, then click to expand a train card and see every stop with predicted arrival times.
 *   **Sort Order:** Order the board by *Leaving first* (the default) or *Arriving first* (when a *To* station is set).
 *   **Operator Filter:** When more than one Train Operating Company (TOC) operates on the route, pick which operators' trains to show.
 *   **Desktop Notifications:** Watch a train to get desktop alerts when it is delayed, cancelled or back on time, when its platform is announced, confirmed or changed, when it is at the platform, and when a faster train to your destination comes along.
