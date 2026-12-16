@@ -56,19 +56,28 @@ class HeldForecastTests(unittest.TestCase):
         self.assertEqual(points[1]["liveTime"], "15:00")
 
     def test_grace_period_before_counting_as_held(self):
-        # Due 15:00: at 15:02 RTT may just not have heard it left yet.
-        points = push_back_held_forecasts(self.held_at_york(), at("15:02"))
+        # Due 15:00: at 15:05 RTT may just not have heard it left yet.
+        points = push_back_held_forecasts(self.held_at_york(), at("15:05"))
         self.assertEqual(points, self.held_at_york())
-        points = push_back_held_forecasts(self.held_at_york(), at("15:03"))
+        points = push_back_held_forecasts(self.held_at_york(), at("15:06"))
         self.assertTrue(points[1]["heldDelayed"])
-        self.assertEqual(points[2]["liveTime"], "15:28")
+        self.assertEqual(points[2]["liveTime"], "15:31")
+
+    def test_shorter_grace_period_at_the_board_station(self):
+        def at_board_station(hhmm):
+            points = self.held_at_york()
+            points[1]["isCurrent"] = True
+            return push_back_held_forecasts(points, at(hhmm))[1].get("heldDelayed", False)
+        self.assertFalse(at_board_station("15:02"))
+        self.assertTrue(at_board_station("15:03"))
 
     def test_held_up_the_line_still_judged_on_rtt_forecast(self):
         # Boarding at Leeds; held at York. The board's own held check must
         # still see York's RTT time (15:00), not the moved-up 15:10.
         points = push_back_held_forecasts(self.held_at_york(), at("15:10"))
         self.assertEqual(_held_up_the_line(points, 2),
-                         {"index": 1, "station": "York", "standing": True, "time": "15:00", "liveTime": "15:00"})
+                         {"index": 1, "station": "York", "standing": True, "time": "15:00", "liveTime": "15:00",
+                          "atBoardStation": False, "boardStationDue": None})
 
     def test_moving_train_keeps_rtt_times(self):
         points = self.held_at_york()
@@ -149,19 +158,19 @@ class UnrecordedTrainTests(unittest.TestCase):
         points = self.no_reports()
         points[0].update(status="departed", actual="14:12")
         points[1].update(status="departed", actual="14:30", hasArrived=True)
-        push_back_held_forecasts(points, at("14:40"))
+        push_back_held_forecasts(points, at("14:43"))
         self.assertEqual([p.get("heldDelayed", False) for p in points], [False, False, True, True])
         # Due at Reading West 14:37, so Reading's 3 minutes on from now.
-        self.assertEqual(points[2]["arrivalLiveTime"], "14:40")
-        self.assertEqual(points[3]["arrivalLiveTime"], "14:43")
+        self.assertEqual(points[2]["arrivalLiveTime"], "14:43")
+        self.assertEqual(points[3]["arrivalLiveTime"], "14:46")
 
     def test_grace_period_before_next_stop_counts_as_overdue(self):
         points = self.no_reports()
         points[0].update(status="departed", actual="14:12")
         points[1].update(status="departed", actual="14:30", hasArrived=True)
-        # Due at Reading West 14:37: not overdue until 14:40.
-        self.assertEqual(push_back_held_forecasts([dict(p) for p in points], at("14:39")), points)
-        self.assertTrue(push_back_held_forecasts([dict(p) for p in points], at("14:40"))[2]["heldDelayed"])
+        # Due at Reading West 14:37: not overdue until 14:43.
+        self.assertEqual(push_back_held_forecasts([dict(p) for p in points], at("14:42")), points)
+        self.assertTrue(push_back_held_forecasts([dict(p) for p in points], at("14:43"))[2]["heldDelayed"])
 
     def test_on_its_way_and_not_yet_due_keeps_rtt_times(self):
         points = self.no_reports()
@@ -173,6 +182,38 @@ class UnrecordedTrainTests(unittest.TestCase):
         for p in points:
             p.update(status="departed", hasArrived=True)
         self.assertEqual(push_back_held_forecasts([dict(p) for p in points], at("14:50")), points)
+
+
+class MissedAtTheStopBeforeTests(unittest.TestCase):
+    """Boarding at Wroxham, with nothing recorded at Salhouse just before."""
+
+    def points(self, wroxham="10:05"):
+        return [
+            stop("Norwich", "09:50", "09:50", status="departed"),
+            stop("Salhouse", "10:00", "10:00", arrival="10:00", arrival_live="10:00"),
+            stop("Wroxham", wroxham, wroxham, arrival=wroxham, arrival_live=wroxham, isCurrent=True),
+            stop("Worstead", "10:12", "10:12", arrival="10:12", arrival_live="10:12"),
+        ]
+
+    def delayed(self, points, hhmm):
+        return [p.get("heldDelayed", False) for p in push_back_held_forecasts(points, at(hhmm))]
+
+    def test_waits_five_minutes_at_the_earlier_stop(self):
+        self.assertEqual(self.delayed(self.points(), "10:05"), [False] * 4)
+        self.assertEqual(self.delayed(self.points(), "10:06"), [False, True, True, True])
+
+    def test_recorded_at_the_board_station_in_time_is_never_delayed(self):
+        points = self.points()
+        points[2].update(atPlatform=True, hasArrived=True)
+        self.assertEqual(self.delayed(points, "10:06"), [False] * 4)
+
+    def test_board_station_time_running_out_first_counts(self):
+        # Only a minute apart: the card reads "Delayed" from 10:04.
+        self.assertEqual(self.delayed(self.points("10:01"), "10:03"), [False] * 4)
+        points = self.points("10:01")
+        self.assertEqual(self.delayed(points, "10:04"), [False, True, True, True])
+        # Still judged on RTT's time there, not the moved-back one.
+        self.assertEqual(_held_up_the_line(points, 2)["boardStationDue"], "10:01")
 
 
 class PassedWithoutReportTests(unittest.TestCase):

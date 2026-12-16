@@ -247,9 +247,9 @@ class AddJourneyArrivalsTests(unittest.TestCase):
         self.assertEqual(train["arrivalSort"], "2026-12-13T02:08")
 
     def test_held_up_the_line_waits_out_grace_period(self):
-        # Expected out of Leicester at 01:09: not held at 01:11, held at 01:12.
-        self.assertIsNone(self._held_up_the_line(1, 11)["heldAt"])
-        self.assertEqual(self._held_up_the_line(1, 12)["heldAt"], "Leicester")
+        # Expected out of Leicester at 01:09: not held at 01:14, held at 01:15.
+        self.assertIsNone(self._held_up_the_line(1, 14)["heldAt"])
+        self.assertEqual(self._held_up_the_line(1, 15)["heldAt"], "Leicester")
 
     def test_rtt_time_still_reachable_is_kept(self):
         # Exp 02:45 at Long Eaton is still possible leaving Leicester now
@@ -300,13 +300,13 @@ class AddJourneyArrivalsTests(unittest.TestCase):
         self.assertEqual(train["notReportedAt"], "Heworth")
 
     def test_not_recorded_at_next_stop_waits_out_grace_period(self):
-        # Expected at Heworth at 13:11, so not overdue until 13:14.
-        self.assertEqual(self._quiet_up_the_line("13:13")["expected"], "Exp 13:51")
-        self.assertEqual(self._quiet_up_the_line("13:14")["expected"], "Delayed")
+        # Expected at Heworth at 13:11, so not overdue until 13:17.
+        self.assertEqual(self._quiet_up_the_line("13:16")["expected"], "Exp 13:51")
+        self.assertEqual(self._quiet_up_the_line("13:17")["expected"], "Delayed")
 
     def test_goes_quiet_between_lookups(self):
-        # Looked up at 13:13 and cached: still noticed at 13:14.
-        self.assertEqual(self._quiet_up_the_line("13:14", fetched_hhmm="13:13")["expected"], "Delayed")
+        # Looked up at 13:16 and cached: still noticed at 13:17.
+        self.assertEqual(self._quiet_up_the_line("13:17", fetched_hhmm="13:16")["expected"], "Delayed")
 
     def test_looked_up_again_before_being_called_late(self):
         points = [
@@ -321,12 +321,12 @@ class AddJourneyArrivalsTests(unittest.TestCase):
                 return journey_arrival("gb-nr:W09564:2026-12-15", "HPL", "MBR")
 
         with patch.object(app, "fetch_calling_points", return_value=points) as fetch:
-            lookup(13, 13, 10)
-            lookup(13, 13, 50)
+            lookup(13, 16, 10)
+            lookup(13, 16, 50)
             self.assertEqual(fetch.call_count, 1)
-            lookup(13, 14, 5)   # overdue since the last lookup
+            lookup(13, 17, 5)   # overdue since the last lookup
             self.assertEqual(fetch.call_count, 2)
-            lookup(13, 14, 35)  # already checked
+            lookup(13, 17, 35)  # already checked
             self.assertEqual(fetch.call_count, 2)
 
     def test_quiet_train_keeps_a_time_it_can_still_make(self):

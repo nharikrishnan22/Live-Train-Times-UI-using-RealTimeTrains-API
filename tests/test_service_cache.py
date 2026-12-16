@@ -70,7 +70,7 @@ class ServiceCacheTests(unittest.TestCase):
             with patch.object(app, "datetime", pinned_now(datetime(2026, 12, 15, 18, 0))):
                 before = app.fetch_calling_points(UID)
             # Same cached answer, later clock: not recorded leaving, so now held.
-            with patch.object(app, "datetime", pinned_now(datetime(2026, 12, 15, 18, 10))):
+            with patch.object(app, "datetime", pinned_now(datetime(2026, 12, 15, 18, 15))):
                 after = app.fetch_calling_points(UID)
         self.assertEqual(rtt.call_count, 1)
         self.assertFalse(before[0].get("heldDelayed"))
