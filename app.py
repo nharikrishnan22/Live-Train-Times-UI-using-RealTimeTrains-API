@@ -1387,10 +1387,15 @@ def fetch_and_normalize_trains(route=None):
 RATE_LIMIT_MESSAGE = "Too many requests"
 REFRESH_ERROR_MESSAGE = "Live departures temporarily unavailable - retrying..."
 NO_TOKEN_MESSAGE = "RTT_TOKEN is not configured."
-# How often each board is fetched again. RTT allows 750 requests an hour in
-# all; a board uses up to about 240 of them at this rate (60 for the board,
+# How often each board is fetched again. RTT allows 100 requests an hour in
+# all; at this rate a board can ask for up to about 240 (60 for the board,
 # 30 for its arrival times, 150 for checking the first few trains).
 REFRESH_SECONDS = 60
+# Less often while the next train is a long way off (see
+# board_refresh_seconds): (minutes away, seconds between refreshes), furthest
+# first. The arrival times and per-train checks then go just as slowly, as
+# their caches have run out by each refresh.
+SLOWER_REFRESHES = ((60, 240), (30, 120))
 # How many different routes can be live at once. Every live route costs RTT
 # requests from the one shared token, so this caps the total however many
 # people are using the site.
@@ -1503,6 +1508,8 @@ class Board:
             generation = self.refresh_generation
         try:
             rate_limited = False
+            # A failed refresh is retried at the usual rate.
+            usual = REFRESH_SECONDS
             if not RTT_TOKEN:
                 self.set_error(NO_TOKEN_MESSAGE)
             else:
@@ -1516,6 +1523,7 @@ class Board:
                         self.trains = normalized
                         self.loaded = True
                     self.set_error(None)
+                    usual = board_refresh_seconds(normalized)
                 except Exception as exc:
                     log.warning("[route %s] RTT refresh error: %s", name, exc)
                     with self.lock:
@@ -1527,7 +1535,7 @@ class Board:
             if took > SLOW_REFRESH_SECONDS:
                 log.warning("[route %s] refresh took %.0fs", name, took)
             with self.lock:
-                self.next_refresh = time.monotonic() + next_refresh_delay(rate_limited)
+                self.next_refresh = time.monotonic() + next_refresh_delay(rate_limited, usual)
             socketio.emit("train_update", self.update_payload(), to=route_room(self.route))
             return rate_limited
         finally:
@@ -1613,17 +1621,37 @@ def unwatch(sid):
                 board.idle_since = time.monotonic()
 
 
-def next_refresh_delay(rate_limited):
+def board_refresh_seconds(train_list):
+    """The usual seconds between refreshes for a board showing train_list:
+    REFRESH_SECONDS, or longer while the next train to leave (or arrive, on
+    an arrivals board) is far enough off (SLOWER_REFRESHES). Cancelled trains
+    and ones that have arrived don't count; one that's overdue is due now.
+    A board with no trains coming refreshes least often."""
+    upcoming = [train["_scheduled_dt"] + timedelta(minutes=train.get("_delay_minutes") or 0)
+                for train in train_list or []
+                if train.get("status") not in ("Cancelled", ARRIVED) and train.get("_scheduled_dt")]
+    if not upcoming:
+        return SLOWER_REFRESHES[0][1]
+    next_dt = min(upcoming)
+    minutes_away = (next_dt - _comparable_now(next_dt, _board_now())).total_seconds() / 60
+    for minutes, seconds in SLOWER_REFRESHES:
+        if minutes_away >= minutes:
+            return seconds
+    return REFRESH_SECONDS
+
+
+def next_refresh_delay(rate_limited, usual=REFRESH_SECONDS):
     """Seconds until a board should refresh again. After a 429 that's exactly
     when Retry-After runs out (plus a moment), so the board comes back when
-    the countdown says it will; otherwise the usual interval, stretched if a
-    per-train lookup tripped the limit."""
+    the countdown says it will; otherwise the usual interval (see
+    board_refresh_seconds), stretched if a per-train lookup tripped the
+    limit."""
     remaining = rate_limit_remaining()
     if rate_limited:
         return remaining + 0.5
     if remaining > 0:
-        return max(REFRESH_SECONDS, remaining + 0.5)
-    return REFRESH_SECONDS
+        return max(usual, remaining + 0.5)
+    return usual
 
 
 def boards_due(now=None):

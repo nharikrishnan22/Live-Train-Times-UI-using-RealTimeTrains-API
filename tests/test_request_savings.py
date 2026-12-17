@@ -124,3 +124,34 @@ class ArrivalTimesTests(SavingsTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BoardRefreshTests(SavingsTestCase):
+    def seconds(self, *trains):
+        return app.board_refresh_seconds(list(trains))
+
+    def test_every_minute_while_a_train_is_close(self):
+        self.assertEqual(self.seconds(train(1, 29), train(2, 90)), 60)
+        self.assertEqual(self.seconds(train(1, -10)), 60)  # overdue
+
+    def test_every_two_minutes_from_half_an_hour_away(self):
+        self.assertEqual(self.seconds(train(1, 30)), 120)
+        self.assertEqual(self.seconds(train(1, 59)), 120)
+
+    def test_every_four_minutes_from_an_hour_away(self):
+        self.assertEqual(self.seconds(train(1, 60), train(2, 120)), 240)
+        self.assertEqual(self.seconds(), 240)
+
+    def test_goes_by_expected_time(self):
+        self.assertEqual(self.seconds(train(1, 20, _delay_minutes=15)), 120)
+
+    def test_cancelled_and_arrived_trains_dont_count(self):
+        self.assertEqual(self.seconds(train(1, 5, status="Cancelled"), train(2, 6, status=app.ARRIVED),
+                                      train(3, 70)), 240)
+
+    def test_rate_limit_still_stretches_it(self):
+        app._start_rate_limit(300)
+        self.addCleanup(setattr, app, "_rate_limited_until", 0.0)
+        self.assertGreater(app.next_refresh_delay(False, 240), 299)
+        app._rate_limited_until = 0.0
+        self.assertEqual(app.next_refresh_delay(False, 240), 240)
