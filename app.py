@@ -794,8 +794,11 @@ def scheduled_service_destination(unique_identity):
 # RTT's request limits (see REFRESH_SECONDS).
 JOURNEY_CACHE_SECONDS = int(os.getenv("JOURNEY_CACHE_SECONDS", "85"))
 JOURNEY_LOOKUP_WORKERS = 4
-# How many of a board's trains are checked.
+# How many of a board's trains are checked, and how far ahead: a train
+# leaving later than this moves up into it well before it matters, so it
+# isn't worth RTT requests yet.
 MAX_CHECKED_TRAINS = 5
+CHECK_AHEAD_MINUTES = 60
 # How many trains a board shows, plus the latest cancelled ones past their
 # time (see MAX_PAST_CANCELLED).
 # They all come in the one board query.
@@ -1094,12 +1097,19 @@ def fetch_arrival_times(route):
 
 
 def trains_to_check(train_list):
-    """The trains to look up one by one: the first MAX_CHECKED_TRAINS, not
+    """The trains to look up one by one: the first MAX_CHECKED_TRAINS
+    expected to leave within CHECK_AHEAD_MINUTES (or already overdue), not
     counting ones that are cancelled or have arrived, or buses RTT never
     records."""
+    now = _board_now()
+
+    def soon(train):
+        expected = train["_scheduled_dt"] + timedelta(minutes=train.get("_delay_minutes") or 0)
+        return expected <= _comparable_now(expected, now) + timedelta(minutes=CHECK_AHEAD_MINUTES)
+
     return [train for train in train_list
             if train.get("status") not in ("Cancelled", ARRIVED)
-            and not train.get("timetableOnly")][:MAX_CHECKED_TRAINS]
+            and not train.get("timetableOnly") and soon(train)][:MAX_CHECKED_TRAINS]
 
 
 def add_journey_arrivals(train_list, from_code, to_code, arriving=False, check=None, arrival_times=None):

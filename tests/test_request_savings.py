@@ -50,8 +50,12 @@ class TrainsToCheckTests(SavingsTestCase):
     def checked(self, *trains):
         return [t["id"] for t in app.trains_to_check(list(trains))]
 
-    def test_however_far_away_they_are(self):
-        self.assertEqual(self.checked(train(1, -5), train(2, 10), train(3, 300)), [1, 2, 3])
+    def test_only_trains_leaving_within_the_hour(self):
+        self.assertEqual(self.checked(train(1, -5), train(2, 10), train(3, 60), train(4, 61), train(5, 300)),
+                         [1, 2, 3])
+
+    def test_goes_by_expected_time(self):
+        self.assertEqual(self.checked(train(1, 50, _delay_minutes=15), train(2, 70, _delay_minutes=-15)), [2])
 
     def test_no_more_than_five(self):
         self.assertEqual(self.checked(*[train(n, n) for n in range(1, 21)]), [1, 2, 3, 4, 5])
