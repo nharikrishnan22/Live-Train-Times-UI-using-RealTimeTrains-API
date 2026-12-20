@@ -89,11 +89,13 @@ train-tracker/
 exchanges it for a short-lived access token:
 
 ```text
-POST https://data.rtt.io/api/get_access_token
+GET https://data.rtt.io/api/get_access_token
 ```
 
 and sends that access token as a bearer token in the `Authorization` header
-of every other request, fetching a new one when it expires. It calls:
+of every other request. A new one is fetched a minute before the
+`validUntil` time RTT gives with it, or straight away if RTT rejects it
+early. It calls:
 
 | Endpoint | Used for |
 | --- | --- |

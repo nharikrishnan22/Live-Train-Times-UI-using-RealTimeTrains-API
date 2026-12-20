@@ -147,11 +147,18 @@ _rate_limited_until = 0.0
 _rate_limit_total = 0
 DEFAULT_RETRY_AFTER = 60
 
-# Cached access token for the location endpoint. Populated lazily by
-# get_access_token() and refreshed whenever the location endpoint reports
-# it's invalid/expired.
+# Cached access token for the data endpoints. Fetched on first use, then
+# again shortly before the validUntil time RTT gives with it, so requests
+# don't fail on an expired token first. A 401 still gets a new one, in case
+# RTT ends a token early.
 access_token_lock = threading.RLock()
 _access_token = None
+# When the cached token should be replaced (monotonic), or None if RTT gave
+# no usable validUntil - then it's kept until RTT rejects it.
+_access_token_renew_at = None
+# How long before validUntil a token is replaced, so a request made just
+# before it runs out (or a server clock a little behind RTT's) doesn't fail.
+TOKEN_RENEW_SECONDS = 60
 
 # Cached station list from /data/stops, used to populate the from/to
 # autocomplete and to validate routes a client asks us to switch to.
@@ -473,7 +480,7 @@ def _start_rate_limit(retry_after):
             _rate_limit_total = retry_after
 
 
-def _rtt_request(url, bearer_token, method="GET"):
+def _rtt_request(url, bearer_token):
     """Issue a bearer-authenticated request against the RTT API and return the parsed JSON body."""
     remaining = rate_limit_remaining()
     if remaining > 0:
@@ -483,7 +490,6 @@ def _rtt_request(url, bearer_token, method="GET"):
         )
     request = urllib.request.Request(
         url,
-        method=method,
         headers={
             "Accept": "application/json",
             "Authorization": f"Bearer {bearer_token}",
@@ -514,39 +520,71 @@ def _rtt_request(url, bearer_token, method="GET"):
 
 
 def fetch_access_token():
-    """Exchange RTT_TOKEN for a short-lived access token via /api/get_access_token."""
+    """Exchange RTT_TOKEN for a short-lived access token via GET
+    /api/get_access_token. Returns (token, seconds until RTT's validUntil),
+    the seconds None if it didn't give a usable one."""
     if not RTT_TOKEN:
         raise RuntimeError("RTT_TOKEN is not set. Configure it before using the RTT API.")
 
-    payload = _rtt_request(RTT_ACCESS_TOKEN_URL, RTT_TOKEN, method="POST")
+    payload = _rtt_request(RTT_ACCESS_TOKEN_URL, RTT_TOKEN)
 
     token = payload.get("token") or payload.get("access_token")
     if not token:
         raise RuntimeError(f"RTT access token response did not include a token: {payload}")
-    return token
+    return token, token_seconds_left(payload.get("validUntil"))
 
 
-def get_access_token(force_refresh=False):
-    """Return a cached access token, fetching (or refetching) one if needed."""
-    global _access_token
+def token_seconds_left(valid_until, now=None):
+    """Seconds from now until a token's validUntil, or None if it's missing,
+    unreadable or already past. A time with no offset is taken as UK time,
+    like RTT's other times."""
+    when = parse_datetime(valid_until)
+    if when is None:
+        return None
+    now = now or datetime.now(timezone.utc)
+    if when.tzinfo is None:
+        when = when.astimezone()
+    seconds = (when - now).total_seconds()
+    return seconds if seconds > 0 else None
+
+
+def token_renew_delay(seconds_left):
+    """Seconds until a token with seconds_left to run should be replaced:
+    TOKEN_RENEW_SECONDS before it expires, but never before half its life
+    has gone, so a very short-lived token isn't fetched on every request."""
+    return max(seconds_left - TOKEN_RENEW_SECONDS, seconds_left / 2)
+
+
+def get_access_token(expired=None):
+    """Return the cached access token, fetching a new one first if there
+    isn't one yet or it's due to be replaced. expired is a token RTT has just
+    rejected: a new one is fetched only if that's still the cached one, so
+    when several requests are rejected together just the first fetches a
+    new token and the rest use it."""
+    global _access_token, _access_token_renew_at
     with access_token_lock:
-        if _access_token is None or force_refresh:
-            _access_token = fetch_access_token()
+        due = _access_token_renew_at is not None and time.monotonic() >= _access_token_renew_at
+        if _access_token is None or due or (expired is not None and expired == _access_token):
+            token, seconds_left = fetch_access_token()
+            _access_token = token
+            _access_token_renew_at = (None if seconds_left is None
+                                      else time.monotonic() + token_renew_delay(seconds_left))
         return _access_token
 
 
 def rtt_get(url, what):
-    """GET an RTT data endpoint with the cached access token, fetching a new
-    token and retrying once if RTT says it has expired (HTTP 401).
+    """GET an RTT data endpoint with the cached access token, retrying once
+    with a new token if RTT says it has expired (HTTP 401).
 
     An error RTT reports in a successful response raises RuntimeError ("RTT
     <what> error: ...") rather than coming back as a payload. Otherwise
     callers would read it as an empty result - "zero departures", say - and
     wipe a board that already has good data on it; raising lets them keep it."""
+    token = get_access_token()
     try:
-        payload = _rtt_request(url, get_access_token())
+        payload = _rtt_request(url, token)
     except RttTokenExpiredError:
-        payload = _rtt_request(url, get_access_token(force_refresh=True))
+        payload = _rtt_request(url, get_access_token(expired=token))
 
     if isinstance(payload, dict) and payload.get("error"):
         raise RuntimeError(f"RTT {what} error: {payload['error']}")
