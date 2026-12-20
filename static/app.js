@@ -1247,14 +1247,23 @@ boardRows.addEventListener("click", (e) => {
 });
 
 // --- Socket.IO live connection ---
-// Each tab follows its own route. The last route shown is remembered in
-// this browser and sent when connecting (and reconnecting), so a reload or
-// a server restart comes back to it rather than the default route.
+// Each tab follows its own route. The route shown is remembered for this
+// tab only (sessionStorage) and sent when connecting, so a reload or a
+// server restart comes back to it. A newly opened tab starts blank and
+// fetches nothing until a route is picked.
 const ROUTE_STORAGE_KEY = "train-tracker-route";
+
+// Routes used to be kept in localStorage, which reopened them in every new
+// tab: clear that old copy.
+try {
+  localStorage.removeItem(ROUTE_STORAGE_KEY);
+} catch (err) {
+  /* nothing saved to clear */
+}
 
 function savedRoute() {
   try {
-    const parsed = JSON.parse(localStorage.getItem(ROUTE_STORAGE_KEY) || "null");
+    const parsed = JSON.parse(sessionStorage.getItem(ROUTE_STORAGE_KEY) || "null");
     // "to" is blank for every departure from a station, and "from" for
     // every arrival at one.
     return parsed && (parsed.arrivals ? parsed.to : parsed.from) ? parsed : null;
@@ -1265,7 +1274,7 @@ function savedRoute() {
 
 function saveRoute(route) {
   try {
-    localStorage.setItem(ROUTE_STORAGE_KEY, JSON.stringify(route));
+    sessionStorage.setItem(ROUTE_STORAGE_KEY, JSON.stringify(route));
   } catch (err) {
     console.warn("Couldn't save the route:", err);
   }
@@ -2370,7 +2379,7 @@ socket.on("no_route", () => {
   tracker.pendingRoute = null;
   tracker.dataRoute = null;
   try {
-    localStorage.removeItem(ROUTE_STORAGE_KEY);
+    sessionStorage.removeItem(ROUTE_STORAGE_KEY);
   } catch (err) {
     /* nothing saved to clear */
   }
