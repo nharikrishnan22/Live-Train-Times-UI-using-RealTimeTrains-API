@@ -1433,7 +1433,7 @@ REFRESH_SECONDS = 60
 # board_refresh_seconds): (minutes away, seconds between refreshes), furthest
 # first. The arrival times and per-train checks then go just as slowly, as
 # their caches have run out by each refresh.
-SLOWER_REFRESHES = ((60, 240), (30, 120))
+SLOWER_REFRESHES = ((60, 240), (30, 180), (15, 120))
 # How many different routes can be live at once. Every live route costs RTT
 # requests from the one shared token, so this caps the total however many
 # people are using the site.
