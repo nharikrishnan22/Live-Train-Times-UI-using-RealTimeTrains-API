@@ -119,7 +119,7 @@ RTT_LOOKBACK_MINUTES = int(os.getenv("RTT_LOOKBACK_MINUTES", "30"))
 RTT_DETAILED = os.getenv("RTT_DETAILED", "true").lower() == "true"
 # How long a train can still show as at the platform after its expected
 # departure minute before it counts as held. RTT hears about a departure a
-# little after the train moves (and the board polls every 60s), so a train
+# little after the train moves (and the board polls every 90s), so a train
 # that left on time can show "at platform" for a minute or two - without
 # this it would flash "Delayed" and send a false held alert.
 HELD_GRACE_MINUTES = 2
@@ -888,11 +888,12 @@ def scheduled_service_destination(unique_identity):
 # --- Checking trains one by one, and their arrivals ---
 # The board query doesn't say where a train has got to, so the next few to
 # leave have their calling points looked up, to catch any held up the line or
-# already gone. Cached so a 60s refresh doesn't re-fetch them every time: 85s
-# means every second refresh (about every 2 minutes), well clear of both
-# the first and the third. These lookups are most of what a board costs from
-# RTT's request limits (see REFRESH_SECONDS).
-JOURNEY_CACHE_SECONDS = int(os.getenv("JOURNEY_CACHE_SECONDS", "85"))
+# already gone. Cached so a 90s refresh doesn't re-fetch them every time:
+# 135s means every second refresh (every 3 minutes), well clear of both the
+# first and the third - and every second one at 120s too (every 4 minutes),
+# when the next train is 15 minutes or more away. These lookups are most of
+# what a board costs from RTT's request limits (see REFRESH_SECONDS).
+JOURNEY_CACHE_SECONDS = int(os.getenv("JOURNEY_CACHE_SECONDS", "135"))
 JOURNEY_LOOKUP_WORKERS = 4
 # How many of a board's trains are checked, and how far ahead: a train
 # leaving later than this moves up into it well before it matters, so it
@@ -1518,13 +1519,15 @@ RATE_LIMIT_MESSAGE = "Too many requests"
 REFRESH_ERROR_MESSAGE = "Live departures temporarily unavailable - retrying..."
 NO_TOKEN_MESSAGE = "RTT_TOKEN is not configured."
 # How often each board is fetched again. RTT allows 100 requests an hour in
-# all; at this rate a board can ask for up to about 240 (60 for the board,
-# 30 for its arrival times, 150 for checking the first few trains).
-REFRESH_SECONDS = 60
+# all; at this rate a board can ask for up to about 160 (40 for the board,
+# 20 for its arrival times, 100 for checking the first few trains), plus one
+# for each open calling-points panel on the refreshes without those checks.
+REFRESH_SECONDS = 90
 # Less often while the next train is a long way off (see
 # board_refresh_seconds): (minutes away, seconds between refreshes), furthest
-# first. The arrival times and per-train checks then go just as slowly, as
-# their caches have run out by each refresh.
+# first. The arrival times and per-train checks then go every second refresh
+# at 120s, and every refresh at 180s and 240s, as their caches
+# (JOURNEY_CACHE_SECONDS) have run out by then.
 SLOWER_REFRESHES = ((60, 240), (30, 180), (15, 120))
 # How many different routes can be live at once. Every live route costs RTT
 # requests from the one shared token, so this caps the total however many
@@ -1815,7 +1818,8 @@ def refresh_loop_status():
 
 def tick(generation):
     """Background loop: refreshes every route someone is watching, each on
-    its own 60s cycle. Routes nobody is watching aren't fetched at all.
+    its own cycle (see board_refresh_seconds). Routes nobody is watching
+    aren't fetched at all.
     Each refresh runs on its own thread, so a slow route never holds up the
     others or the loop itself."""
     global _last_tick

@@ -130,9 +130,15 @@ class BoardRefreshTests(SavingsTestCase):
     def seconds(self, *trains):
         return app.board_refresh_seconds(list(trains))
 
-    def test_every_minute_while_a_train_is_close(self):
-        self.assertEqual(self.seconds(train(1, 14), train(2, 90)), 60)
-        self.assertEqual(self.seconds(train(1, -10)), 60)  # overdue
+    def test_every_minute_and_a_half_while_a_train_is_close(self):
+        self.assertEqual(self.seconds(train(1, 14), train(2, 90)), 90)
+        self.assertEqual(self.seconds(train(1, -10)), 90)  # overdue
+
+    def test_train_checks_every_second_refresh(self):
+        # Cached past one refresh but not two, at 90s and at 120s.
+        for seconds in (app.REFRESH_SECONDS, 120):
+            with self.subTest(seconds=seconds):
+                self.assertTrue(seconds < app.JOURNEY_CACHE_SECONDS < 2 * seconds)
 
     def test_every_two_minutes_from_a_quarter_of_an_hour_away(self):
         self.assertEqual(self.seconds(train(1, 15)), 120)
