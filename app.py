@@ -1195,18 +1195,22 @@ def apply_carried_delay(train, minutes):
 
 
 _arrivals_cache = {}
+# How old the arrivals query can be when it's only wanted for the trains you
+# can't get off at the "to" station (see with_journey_arrivals).
+CANT_ALIGHT_SECONDS = int(os.getenv("CANT_ALIGHT_SECONDS", "900"))
 
 
-def fetch_arrival_times(route):
+def fetch_arrival_times(route, max_age=None):
     """When each train on a from/to route gets to the "to" station, by
     uniqueIdentity, from a single RTT query: {"arrival", "arrivalScheduled",
     "stopsBetween"} as from journey_arrival(), or {"cantAlight": True}. Cached
-    like the per-train lookups."""
+    like the per-train lookups, or for max_age seconds if given."""
     key = (route["from"], route["to"])
     now = time.monotonic()
+    max_age = JOURNEY_CACHE_SECONDS if max_age is None else max_age
     with _journey_cache_lock:
         cached = _arrivals_cache.get(key)
-    if cached and now - cached[0] < JOURNEY_CACHE_SECONDS:
+    if cached and now - cached[0] < max_age:
         return cached[1]
 
     params = build_rtt_params({"from": route["from"], "to": route["to"], "arrivals": True})
@@ -1357,10 +1361,16 @@ def add_journey_arrivals(train_list, from_code, to_code, arriving=False, check=N
     return train_list
 
 
-def with_journey_arrivals(train_list, route):
+def with_journey_arrivals(train_list, route, want_arrivals=True):
     """add_journey_arrivals() for a route's board, checking only the first
     few trains. If the arrival times can't be fetched, no train has one,
     rather than just the few that were checked.
+    want_arrivals is whether anything uses the arrival times (see
+    Board.needs_arrivals). If not, no train has one, and the query is made
+    only every CANT_ALIGHT_SECONDS, for the trains you can't get off at the
+    "to" station (which come off the board): that hardly ever changes on the
+    day. The checks still run, to catch trains held up the line or already
+    gone.
     Kept out of fetch_and_normalize_trains() so the board itself never waits
     on, or fails because of, the extra per-train lookups."""
     check = trains_to_check(train_list)
@@ -1369,12 +1379,14 @@ def with_journey_arrivals(train_list, route):
     arrival_times = None
     if train_list and route.get("to"):
         try:
-            arrival_times = fetch_arrival_times(route)
+            arrival_times = fetch_arrival_times(route, None if want_arrivals else CANT_ALIGHT_SECONDS)
         except Exception as exc:
             log.warning("[route %s] arrival times failed: %s", ">".join(board_key(route)), exc)
+    if arrival_times is not None and not want_arrivals:
+        arrival_times = {uid: info for uid, info in arrival_times.items() if info.get("cantAlight")}
     train_list = add_journey_arrivals(train_list, route.get("from"), route.get("to"),
                                       check=check, arrival_times=arrival_times)
-    if arrival_times is None:
+    if arrival_times is None or not want_arrivals:
         for train in train_list:
             train.update({"arrival": None, "arrivalScheduled": None, "stopsBetween": None,
                           "journeyMinutes": None, "arrivalSort": None})
@@ -1624,6 +1636,16 @@ class Board:
         self.viewers = set()
         self.idle_since = None
         self.next_refresh = 0.0
+        # A viewer started needing arrival times after this refresh decided
+        # it didn't need them (see on_needs_arrivals): refresh again at once.
+        self.arrivals_asked = False
+
+    def needs_arrivals(self):
+        """Whether anyone watching uses this board's arrival times: for
+        sorting by "Arriving first", or for the alert about a faster train
+        to a train they're watching (see on_needs_arrivals)."""
+        with boards_lock:
+            return bool(self.viewers & arrivals_wanted)
 
     def set_error(self, message, retry_total=None):
         with self.lock:
@@ -1679,9 +1701,14 @@ class Board:
                 self.set_error(NO_TOKEN_MESSAGE)
             else:
                 try:
-                    normalized = with_journey_arrivals(
-                        fetch_and_normalize_trains(self.route), self.route
-                    )
+                    trains = fetch_and_normalize_trains(self.route)
+                    # Decided after the board query, so a viewer who said
+                    # they need arrival times while it ran is counted.
+                    want_arrivals = self.needs_arrivals()
+                    with self.lock:
+                        self.arrivals_asked = False
+                    normalized = with_journey_arrivals(trains, self.route,
+                                                       want_arrivals=want_arrivals)
                     with self.lock:
                         if generation != self.refresh_generation:
                             return None  # gave up on as stuck; a newer one took over
@@ -1701,6 +1728,11 @@ class Board:
                 log.warning("[route %s] refresh took %.0fs", name, took)
             with self.lock:
                 self.next_refresh = time.monotonic() + next_refresh_delay(rate_limited, usual)
+                # Once only, so a refresh that keeps failing isn't retried
+                # straight away again and again.
+                if self.arrivals_asked and not rate_limited:
+                    self.arrivals_asked = False
+                    self.next_refresh = 0.0
             socketio.emit("train_update", self.update_payload(), to=route_room(self.route))
             return rate_limited
         finally:
@@ -1720,6 +1752,9 @@ boards_lock = threading.RLock()
 boards = {}
 # Which route each connected browser tab is watching, by Socket.IO sid.
 viewer_routes = {}
+# The tabs (by sid) that use their board's arrival times. Only boards with
+# one of them watching fetch arrival times (see Board.needs_arrivals).
+arrivals_wanted = set()
 
 
 def board_key(route):
@@ -1763,6 +1798,8 @@ def watch_route(sid, route):
     with boards_lock:
         old_key = viewer_routes.get(sid)
         if old_key and old_key != board_key(route):
+            # The page says again for the new route (see on_needs_arrivals).
+            arrivals_wanted.discard(sid)
             old = boards.get(old_key)
             if old is not None:
                 old.viewers.discard(sid)
@@ -1778,6 +1815,7 @@ def watch_route(sid, route):
 
 def unwatch(sid):
     with boards_lock:
+        arrivals_wanted.discard(sid)
         key = viewer_routes.pop(sid, None)
         board = boards.get(key) if key else None
         if board is not None:
@@ -1898,6 +1936,7 @@ class RateLimiter:
 
 calling_points_limiter = RateLimiter(int(os.getenv("CALLING_POINTS_PER_MINUTE", "30")), 60)
 route_change_limiter = RateLimiter(int(os.getenv("ROUTE_CHANGES_PER_MINUTE", "10")), 60)
+arrivals_limiter = RateLimiter(int(os.getenv("ARRIVALS_REQUESTS_PER_MINUTE", "6")), 60)
 
 
 def client_ip():
@@ -2095,6 +2134,32 @@ def on_connect(auth=None):
 @socketio.on("disconnect")
 def on_disconnect(*_args):
     unwatch(request.sid)
+
+
+@socketio.on("needs_arrivals")
+def on_needs_arrivals(data):
+    """This tab does or doesn't use its board's arrival times ({"on": bool}):
+    it's sorting by "Arriving first", or watching a train (whose alert
+    about a faster train needs them). If it does and the board has none yet,
+    the board refreshes straight away - limited by arrivals_limiter, past
+    which they come with the next refresh."""
+    on = isinstance(data, dict) and data.get("on") is True
+    sid = request.sid
+    with boards_lock:
+        (arrivals_wanted.add if on else arrivals_wanted.discard)(sid)
+        key = viewer_routes.get(sid)
+        board = boards.get(key) if key else None
+    if not on or board is None or board.route.get("arrivals") or not board.route.get("to"):
+        return
+    with board.lock:
+        if any(t.get("arrivalSort") for t in board.trains):
+            return
+    if not arrivals_limiter.allow(sid):
+        return
+    with board.lock:
+        board.arrivals_asked = True
+        if not board.refreshing():
+            board.next_refresh = 0.0
 
 
 @socketio.on("set_route")

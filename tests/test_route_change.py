@@ -30,7 +30,7 @@ class RouteBoardTests(unittest.TestCase):
             # Run the first fetch for a new route inline, not on a thread.
             patch.object(app.socketio, "start_background_task", side_effect=lambda fn, *a: fn(*a)),
             patch.object(app, "fetch_and_normalize_trains", side_effect=self.fake_fetch),
-            patch.object(app, "with_journey_arrivals", side_effect=lambda trains, route=None: trains),
+            patch.object(app, "with_journey_arrivals", side_effect=lambda trains, route=None, **_: trains),
         ]
         for p in self.patches:
             p.start()
@@ -278,7 +278,7 @@ class RefreshLoopTests(unittest.TestCase):
         self.assertFalse(board.refreshing())
         with patch.object(app, "RTT_TOKEN", "token"), \
              patch.object(app, "fetch_and_normalize_trains", return_value=[{"id": 1}]), \
-             patch.object(app, "with_journey_arrivals", side_effect=lambda t, r: t), \
+             patch.object(app, "with_journey_arrivals", side_effect=lambda t, r, **_: t), \
              patch.object(app.socketio, "emit") as emit:
             self.assertFalse(board.refresh())
         emit.assert_called_once()
@@ -295,7 +295,7 @@ class RefreshLoopTests(unittest.TestCase):
 
         with patch.object(app, "RTT_TOKEN", "token"), \
              patch.object(app, "fetch_and_normalize_trains", side_effect=stuck_then_replaced), \
-             patch.object(app, "with_journey_arrivals", side_effect=lambda t, r: t), \
+             patch.object(app, "with_journey_arrivals", side_effect=lambda t, r, **_: t), \
              patch.object(app.socketio, "emit") as emit:
             self.assertIsNone(board.refresh())
         emit.assert_not_called()

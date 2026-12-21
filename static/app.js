@@ -1754,6 +1754,7 @@ async function toggleWatch(id) {
       notifyMemory.delete(idKey);
     }
   }
+  sendArrivalNeed();
 
   // Flip just this train's bell straight away. Rebuilding the whole board
   // here made the tap feel laggy, and waiting on the permission prompt first
@@ -1869,15 +1870,32 @@ function sortTrains(trains) {
   });
 }
 
-function boardHasArrivals() {
-  return (window.TrainTracker.trains || []).some((t) => t.arrivalSort);
+// Only a journey (from and to) has arrival times to sort by. They're there
+// only while something uses them (see sendArrivalNeed), so this can't wait
+// for them to turn up.
+function boardCanSortByArrival() {
+  const route = window.TrainTracker.dataRoute;
+  return Boolean(route && route.to && !route.arrivals);
+}
+
+// The server only fetches arrival times for a board while one of its tabs
+// uses them: to sort by "Arriving first", or for the alert about a faster
+// train to a watched one still on the board. Each tab tells it whenever
+// that changes (checked on every update too, as watched trains leave), and
+// again on every route_updated, as that's a new route or a new connection.
+let arrivalNeedSent = null;
+function sendArrivalNeed(force = false) {
+  const watchedHere = (window.TrainTracker.trains || [])
+    .some((t) => NotifySettings.watchedIds.has(trainKey(t)));
+  const on = sortOrder === "arr" || watchedHere;
+  if (!force && on === arrivalNeedSent) return;
+  arrivalNeedSent = on;
+  socket.emit("needs_arrivals", { on });
 }
 
 function renderSortToggle() {
   if (!sortToggle) return;
-  // Pointless without any arrival times (e.g. while the server is still
-  // looking them up after a route change).
-  sortToggle.classList.toggle("hidden", !boardHasArrivals());
+  sortToggle.classList.toggle("hidden", !boardCanSortByArrival());
   sortToggle.querySelectorAll("button").forEach((btn) => {
     btn.setAttribute("aria-pressed", btn.dataset.sort === sortOrder ? "true" : "false");
   });
@@ -1898,6 +1916,7 @@ if (sortToggle) {
     if (!btn || btn.dataset.sort === sortOrder) return;
     sortOrder = btn.dataset.sort;
     saveSortOrder();
+    sendArrivalNeed();
     renderSortToggle();
     renderBoard();
     if (window.__pipRender) window.__pipRender();
@@ -2436,6 +2455,11 @@ socket.on("route_error", (err) => {
   routeError.textContent = (err && err.message) || "Couldn't update the route.";
   routeError.classList.remove("hidden");
 });
+
+// Registered after the other route_updated handlers, so the route's own
+// sort order has been loaded by the time it's sent.
+socket.on("route_updated", () => sendArrivalNeed(true));
+window.TrainTracker.onUpdate(() => sendArrivalNeed());
 
 loadStops();
 
