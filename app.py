@@ -372,6 +372,9 @@ def normalize_service_to_train(service, train_id, arriving=False):
         "uniqueIdentity": unique_identity,
         "_scheduled_dt": scheduled_dt,
         "_delay_minutes": delay_minutes,
+        # Whether the board query had anything live for it here; if not,
+        # its stops can give it a delay (apply_carried_delay).
+        "_has_live_data": has_live_data(temporal_data),
         # RTT's live "the train is physically at the platform" flag, at the
         # boarding station. Public (no underscore) because the calling-points
         # panel uses it to show the train's position before it departs; also
@@ -648,20 +651,19 @@ def normalize_calling_point(location, now, current_short_codes=None, to_short_co
                 break
 
     actual_dt = parse_datetime(primary_block.get("realtimeActual"))
-    forecast_dt = parse_datetime(primary_block.get("realtimeForecast"))
-    live_dt = actual_dt or forecast_dt
+    live_dt, delay = _block_live_time(primary_block, scheduled_dt)
 
     # The arrival side, kept separately: "time" above is the departure at
     # intermediate stops, but "when do I get there" needs the arrival.
     arrival_scheduled_dt = None
     arrival_live_dt = None
+    arrival_delay = None
     if arrival_block:
         for field in ["scheduleAdvertised", "scheduleInternal"]:
             arrival_scheduled_dt = parse_datetime(arrival_block.get(field))
             if arrival_scheduled_dt:
                 break
-        arrival_live_dt = (parse_datetime(arrival_block.get("realtimeActual"))
-                           or parse_datetime(arrival_block.get("realtimeForecast")))
+        arrival_live_dt, arrival_delay = _block_live_time(arrival_block, arrival_scheduled_dt)
     arrival_cancelled = bool(arrival_block and arrival_block.get("isCancelled"))
 
     if is_cancelled:
@@ -700,7 +702,63 @@ def normalize_calling_point(location, now, current_short_codes=None, to_short_co
         "hasArrived": bool(arrival_block and arrival_block.get("realtimeActual")),
         "canAlight": call_allows(temporal_data, ALIGHTING_CALL_TYPES),
         "_scheduled_dt": scheduled_dt,
+        # For carry_delay_forward(): the minutes late RTT gives each side
+        # (None if it gives nothing), and whether "time" is the arrival.
+        "_delay": delay,
+        "_arrival_scheduled_dt": arrival_scheduled_dt,
+        "_arrival_delay": arrival_delay,
+        "_time_is_arrival": primary_block is arrival_block,
     }
+
+
+def _block_live_time(block, scheduled_dt):
+    """(live time, minutes late) for one of a stop's timing blocks: its
+    recorded or forecast time, or else - as the card does - its scheduled
+    time plus RTT's minutes-late figure. The live time is None when RTT
+    gives none, or only a figure of 0 or less (on time); the minutes are
+    None only when RTT says nothing at all."""
+    live_dt = parse_datetime(block.get("realtimeActual")) or parse_datetime(block.get("realtimeForecast"))
+    if live_dt:
+        try:
+            delay = int((live_dt - scheduled_dt).total_seconds() // 60) if scheduled_dt else None
+        except TypeError:  # one has a timezone and the other doesn't
+            delay = None
+        return live_dt, delay
+    lateness = _lateness_minutes(block)
+    if lateness is not None and lateness > 0 and scheduled_dt:
+        return scheduled_dt + timedelta(minutes=lateness), lateness
+    return None, lateness
+
+
+def carry_delay_forward(points):
+    """A stop still to come that RTT gives no time or figure for takes the
+    last delay RTT gave before it, at an earlier stop or on its way into
+    this one: 6 minutes late there makes it scheduled + 6 here. Those times
+    are marked delayCarried (departure, or "time") and arrivalDelayCarried.
+    Being early or on time carries nothing. Cancelled stops neither give
+    nor take a delay. Updates points in place."""
+    last = None
+    for point in points:
+        if point.get("status") == "cancelled":
+            continue
+        upcoming = point.get("status") == "future" and not point.get("noReport")
+        sides = ["time"] if point["_time_is_arrival"] else ["arrival", "time"]
+        for side in sides:
+            known = point["_arrival_delay"] if side == "arrival" else point["_delay"]
+            if known is not None:
+                last = known
+                continue
+            if not upcoming or last is None or last <= 0:
+                continue
+            carried = lambda scheduled: (scheduled + timedelta(minutes=last)).strftime("%H:%M")
+            if side == "arrival" or point["_time_is_arrival"]:
+                if point["_arrival_scheduled_dt"] and not point.get("arrivalCancelled"):
+                    point["arrivalLiveTime"] = carried(point["_arrival_scheduled_dt"])
+                    point["arrivalDelayCarried"] = True
+            if side == "time" and point["_scheduled_dt"]:
+                point["liveTime"] = point["expected"] = carried(point["_scheduled_dt"])
+                point["delayCarried"] = True
+    return points
 
 
 def _reached(point):
@@ -794,9 +852,13 @@ def fetch_calling_points(unique_identity, current_short_codes=None, to_short_cod
     ]
     points.sort(key=lambda p: (p["_scheduled_dt"] is None, p["_scheduled_dt"]))
 
-    for point in points:
-        del point["_scheduled_dt"]
     mark_passed_without_report(points)
+    # Before push_back_held_forecasts(), which goes by when RTT expected it.
+    if not timetable_only:
+        carry_delay_forward(points)
+    for point in points:
+        for internal in [key for key in point if key.startswith("_")]:
+            del point[internal]
     if timetable_only:
         for point in points:
             point["timetableOnly"] = True
@@ -1025,6 +1087,20 @@ def journey_arrival(unique_identity, from_code, to_code, timetable_only=False, a
         here_time = (here.get("arrivalTime") if arriving else None) or here["time"]
         waiting = {"waitingAt": held, "heldRunToBoarding": _minutes_between(held["time"], here_time)}
 
+    # The board query gives the card nothing RTT doesn't give at this stop,
+    # so a delay the stops carry here (carry_delay_forward) goes to the card
+    # too, to keep the two the same. Not once the stops read "Delayed" for
+    # being held (their times are then pushed back, not RTT's): the card
+    # reads "Delayed" then too (mark_overdue, apply_held_up_the_line).
+    carried = {}
+    if boarding_idx is not None and not points[boarding_idx].get("heldDelayed"):
+        here = points[boarding_idx]
+        if arriving and here.get("arrivalDelayCarried"):
+            carried = {"boardCarriedDelay": _minutes_between(here["arrivalTime"], here["arrivalLiveTime"])}
+        elif not arriving and here.get("delayCarried"):
+            carried = {"boardCarriedDelay": _minutes_between(here["time"], here["liveTime"])}
+    waiting.update(carried)
+
     result = None
     if boarding_idx is not None and any(_reached(p) for p in points[boarding_idx + 1:]):
         result = {"leftBoarding": True}
@@ -1089,6 +1165,20 @@ def apply_held_up_the_line(train, info, departs, arrives):
     return max(arrives, now + timedelta(minutes=info["heldRunToArrival"]))
 
 
+def apply_carried_delay(train, minutes):
+    """Give a card the delay its stops carry to the board's station (see
+    carry_delay_forward) when the board query had no live data for it
+    there: "Exp" that time, or "Delayed" if even that has passed
+    (mark_overdue, worked out again with the new delay)."""
+    if train.get("_has_live_data") or train.get("timetableOnly") or train["status"] in ("Cancelled", ARRIVED):
+        return
+    train["_delay_minutes"] = minutes
+    train.pop("_overdue", None)
+    train["status"] = "Delayed"
+    train["expected"] = expected_text("Delayed", train["_scheduled_dt"], minutes)
+    mark_overdue(train, _board_now())
+
+
 _arrivals_cache = {}
 
 
@@ -1119,7 +1209,7 @@ def fetch_arrival_times(route):
             times[identity] = {"cantAlight": True}
             continue
         scheduled = parse_datetime(arrival.get("scheduleAdvertised")) or parse_datetime(arrival.get("scheduleInternal"))
-        live = parse_datetime(arrival.get("realtimeActual")) or parse_datetime(arrival.get("realtimeForecast"))
+        live, _ = _block_live_time(arrival, scheduled)
         if scheduled:
             times[identity] = {
                 "arrival": (live or scheduled).strftime("%H:%M"),
@@ -1207,6 +1297,8 @@ def add_journey_arrivals(train_list, from_code, to_code, arriving=False, check=N
         # sort by (with "Arriving first" it goes to the bottom).
         if not info or train.get("status") == "Cancelled":
             continue
+        if info.get("boardCarriedDelay"):
+            apply_carried_delay(train, info["boardCarriedDelay"])
         departs = train["_scheduled_dt"] + timedelta(minutes=train.get("_delay_minutes") or 0)
         if not to_code:
             if info.get("waitingAt") and not train.get("atPlatform"):
