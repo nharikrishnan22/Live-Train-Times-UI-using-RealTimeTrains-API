@@ -375,6 +375,10 @@ def normalize_service_to_train(service, train_id, arriving=False):
         # Whether the board query had anything live for it here; if not,
         # its stops can give it a delay (apply_carried_delay).
         "_has_live_data": has_live_data(temporal_data),
+        # Starts its journey here (no arrival), so there's nowhere up the
+        # line for it to be held - see trains_to_check().
+        "_starts_here": (not arriving and isinstance(departure_block, dict)
+                         and not isinstance(arrival_block, dict)),
         # RTT's live "the train is physically at the platform" flag, at the
         # boarding station. Public (no underscore) because the calling-points
         # panel uses it to show the train's position before it departs; also
@@ -894,6 +898,12 @@ def scheduled_service_destination(unique_identity):
 # when the next train is 15 minutes or more away. These lookups are most of
 # what a board costs from RTT's request limits (see REFRESH_SECONDS).
 JOURNEY_CACHE_SECONDS = int(os.getenv("JOURNEY_CACHE_SECONDS", "135"))
+# Trains still FAR_CHECK_MINUTES or more away are checked less often: 315s
+# means every fourth 90s refresh (every 6 minutes), clear of the third and
+# fifth. Nothing up the line matters much yet, and a train that becomes
+# overdue is checked again straight away (see journey_arrival).
+FAR_CHECK_MINUTES = 20
+FAR_CHECK_CACHE_SECONDS = int(os.getenv("FAR_CHECK_CACHE_SECONDS", "315"))
 JOURNEY_LOOKUP_WORKERS = 4
 # How many of a board's trains are checked, and how far ahead: a train
 # leaving later than this moves up into it well before it matters, so it
@@ -1047,7 +1057,8 @@ def _held_up_the_line(points, boarding_idx):
     return waiting if waiting["index"] <= last_useful else None
 
 
-def journey_arrival(unique_identity, from_code, to_code, timetable_only=False, arriving=False):
+def journey_arrival(unique_identity, from_code, to_code, timetable_only=False, arriving=False,
+                    max_age=None):
     """Arrival details at to_code for one service boarded at from_code:
     {"arrival", "arrivalScheduled", "stopsBetween"}, or None if the service
     doesn't reach to_code after boarding (or is cancelled there). Has
@@ -1060,12 +1071,15 @@ def journey_arrival(unique_identity, from_code, to_code, timetable_only=False, a
     With no to_code (every departure from from_code) there's no arrival,
     just "leftBoarding", or "waitingAt" if it's still to get here. arriving
     is the same for an arrivals board, where from_code is the station it's
-    arriving at and its time there is its arrival."""
+    arriving at and its time there is its arrival.
+    max_age is how old a cached answer can be, in seconds
+    (JOURNEY_CACHE_SECONDS if not given; see check_cache_seconds)."""
     key = (unique_identity, from_code, to_code, timetable_only, arriving)
     now = datetime.now()
+    max_age = JOURNEY_CACHE_SECONDS if max_age is None else max_age
     with _journey_cache_lock:
         cached = _journey_cache.get(key)
-    if cached and (now - cached[0]).total_seconds() < JOURNEY_CACHE_SECONDS:
+    if cached and (now - cached[0]).total_seconds() < max_age:
         # A train that has become overdue since it was looked up may have been
         # recorded since too, so check before calling it late.
         waiting = (cached[1] or {}).get("waitingAt")
@@ -1226,19 +1240,34 @@ def fetch_arrival_times(route):
 
 
 def trains_to_check(train_list):
-    """The trains to look up one by one: the first MAX_CHECKED_TRAINS
+    """The trains to look up one by one: of the first MAX_CHECKED_TRAINS
     expected to leave within CHECK_AHEAD_MINUTES (or already overdue), not
     counting ones that are cancelled or have arrived, or buses RTT never
-    records."""
+    records, the ones there's something to find out about. A train that
+    starts here can't be held up the line, and one at the platform is
+    already where it should be, so neither is checked - until it's overdue
+    (see mark_overdue), when RTT may have missed it leaving and the check
+    is what notices it's gone."""
     now = _board_now()
 
     def soon(train):
         expected = train["_scheduled_dt"] + timedelta(minutes=train.get("_delay_minutes") or 0)
         return expected <= _comparable_now(expected, now) + timedelta(minutes=CHECK_AHEAD_MINUTES)
 
-    return [train for train in train_list
-            if train.get("status") not in ("Cancelled", ARRIVED)
-            and not train.get("timetableOnly") and soon(train)][:MAX_CHECKED_TRAINS]
+    first = [train for train in train_list
+             if train.get("status") not in ("Cancelled", ARRIVED)
+             and not train.get("timetableOnly") and soon(train)][:MAX_CHECKED_TRAINS]
+    return [train for train in first
+            if train.get("_overdue") or not (train.get("_starts_here") or train.get("atPlatform"))]
+
+
+def check_cache_seconds(train):
+    """How old a train's cached check can be: FAR_CHECK_CACHE_SECONDS while
+    it's still FAR_CHECK_MINUTES or more from leaving (or arriving, on an
+    arrivals board), JOURNEY_CACHE_SECONDS once it's closer."""
+    expected = train["_scheduled_dt"] + timedelta(minutes=train.get("_delay_minutes") or 0)
+    minutes_away = (expected - _comparable_now(expected, _board_now())).total_seconds() / 60
+    return FAR_CHECK_CACHE_SECONDS if minutes_away >= FAR_CHECK_MINUTES else JOURNEY_CACHE_SECONDS
 
 
 def add_journey_arrivals(train_list, from_code, to_code, arriving=False, check=None, arrival_times=None):
@@ -1270,7 +1299,8 @@ def add_journey_arrivals(train_list, from_code, to_code, arriving=False, check=N
             return None
         try:
             return journey_arrival(train["uniqueIdentity"], from_code, to_code,
-                                   timetable_only=bool(train.get("timetableOnly")), arriving=arriving)
+                                   timetable_only=bool(train.get("timetableOnly")), arriving=arriving,
+                                   max_age=check_cache_seconds(train))
         except Exception as exc:
             log.warning("[journey] %s arrival lookup failed: %s", train.get("uniqueIdentity"), exc)
             return None
@@ -1519,9 +1549,11 @@ RATE_LIMIT_MESSAGE = "Too many requests"
 REFRESH_ERROR_MESSAGE = "Live departures temporarily unavailable - retrying..."
 NO_TOKEN_MESSAGE = "RTT_TOKEN is not configured."
 # How often each board is fetched again. RTT allows 100 requests an hour in
-# all; at this rate a board can ask for up to about 160 (40 for the board,
-# 20 for its arrival times, 100 for checking the first few trains), plus one
-# for each open calling-points panel on the refreshes without those checks.
+# all; at this rate a board can ask for up to about 130 (40 for the board,
+# 20 for its arrival times, about 70 for checking the first few trains - 20
+# each for ones under FAR_CHECK_MINUTES away, 10 for ones further off, none
+# for ones that start here or are at the platform), plus one for each open
+# calling-points panel on the refreshes without a check of that train.
 REFRESH_SECONDS = 90
 # Less often while the next train is a long way off (see
 # board_refresh_seconds): (minutes away, seconds between refreshes), furthest

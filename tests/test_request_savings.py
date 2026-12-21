@@ -64,6 +64,66 @@ class TrainsToCheckTests(SavingsTestCase):
         self.assertEqual(self.checked(train(1, 5, status="Cancelled"), train(2, 6, status=app.ARRIVED),
                                       train(3, 7, timetableOnly=True), train(4, 8)), [4])
 
+    def test_skips_trains_starting_here_or_at_the_platform(self):
+        self.assertEqual(self.checked(train(1, 3, atPlatform=True), train(2, 5, _starts_here=True),
+                                      train(3, 8)), [3])
+
+    def test_skipped_trains_dont_free_a_place_for_a_later_one(self):
+        trains = [train(n, n * 5, _starts_here=True) for n in range(1, 6)] + [train(6, 30)]
+        self.assertEqual(self.checked(*trains), [])
+
+    def test_checked_again_once_overdue(self):
+        self.assertEqual(self.checked(train(1, -4, atPlatform=True, _overdue=True),
+                                      train(2, -4, _starts_here=True, _overdue=True)), [1, 2])
+
+
+class StartsHereTests(unittest.TestCase):
+    def normalize(self, **temporal):
+        return app.normalize_service_to_train({"temporalData": temporal}, 1, arriving=False)
+
+    def test_no_arrival_means_it_starts_here(self):
+        self.assertTrue(self.normalize(departure={"scheduleAdvertised": iso(5)})["_starts_here"])
+
+    def test_calling_here_on_the_way(self):
+        train = self.normalize(arrival={"scheduleAdvertised": iso(4)}, departure={"scheduleAdvertised": iso(5)})
+        self.assertFalse(train["_starts_here"])
+
+    def test_never_on_an_arrivals_board(self):
+        train = app.normalize_service_to_train(
+            {"temporalData": {"arrival": {"scheduleAdvertised": iso(5)}}}, 1, arriving=True)
+        self.assertFalse(train["_starts_here"])
+
+
+class CheckFrequencyTests(SavingsTestCase):
+    def test_far_trains_are_checked_less_often(self):
+        self.assertEqual(app.check_cache_seconds(train(1, 20)), app.FAR_CHECK_CACHE_SECONDS)
+        self.assertEqual(app.check_cache_seconds(train(1, 25, _delay_minutes=-6)), app.JOURNEY_CACHE_SECONDS)
+        self.assertEqual(app.check_cache_seconds(train(1, 19)), app.JOURNEY_CACHE_SECONDS)
+        self.assertEqual(app.check_cache_seconds(train(1, -3)), app.JOURNEY_CACHE_SECONDS)
+
+    def test_far_check_is_every_fourth_refresh(self):
+        self.assertTrue(3 * app.REFRESH_SECONDS < app.FAR_CHECK_CACHE_SECONDS < 4 * app.REFRESH_SECONDS)
+
+    def test_cached_check_reused_by_age(self):
+        far, near = train(1, 30), train(2, 5)
+        with patch.object(app, "fetch_calling_points", return_value=[]) as fetch:
+            for seconds in (0, 200):
+                when = NOW + timedelta(seconds=seconds)
+                with patch.object(app, "datetime", pinned_now(when)):
+                    app.add_journey_arrivals([far, near], "YRK", "LDS")
+        # At 200s the far train's check (under 315s old) is reused; the near
+        # one's (over 135s) is fetched again.
+        self.assertEqual([c.args[0] for c in fetch.call_args_list].count(far["uniqueIdentity"]), 1)
+        self.assertEqual([c.args[0] for c in fetch.call_args_list].count(near["uniqueIdentity"]), 2)
+
+
+def pinned_now(when):
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return when if tz is None else when.astimezone(tz)
+    return FixedDatetime
+
 
 class ArrivalTimesTests(SavingsTestCase):
     def fetch(self, *services):

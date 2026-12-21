@@ -118,7 +118,10 @@ class CallingPointTests(unittest.TestCase):
         train = app.normalize_service_to_train(service(), 1)
         with patch.object(app, "journey_arrival", return_value=None) as lookup:
             app.add_journey_arrivals([train], "WBC", "ELY")
-        lookup.assert_called_once_with("gb-nr:B1:2026-12-15", "WBC", "ELY", timetable_only=True, arriving=False)
+        lookup.assert_called_once()
+        self.assertEqual(lookup.call_args.args, ("gb-nr:B1:2026-12-15", "WBC", "ELY"))
+        self.assertTrue(lookup.call_args.kwargs["timetable_only"])
+        self.assertFalse(lookup.call_args.kwargs["arriving"])
 
 
 class BoardLookupTests(unittest.TestCase):
