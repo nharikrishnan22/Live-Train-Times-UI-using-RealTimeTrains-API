@@ -808,17 +808,24 @@ def mark_passed_without_report(points):
 # stops: those depend on the time now (passed, held), so they're worked out
 # afresh from it on every use.
 SERVICE_CACHE_SECONDS = int(os.getenv("SERVICE_CACHE_SECONDS", "30"))
+# A calling-points panel for a train still FAR_STOPS_MINUTES or more away
+# takes an answer up to this old: its stops hardly change that far out, and
+# an open panel otherwise asks again on every board update.
+FAR_STOPS_MINUTES = 30
+FAR_STOPS_CACHE_SECONDS = int(os.getenv("FAR_STOPS_CACHE_SECONDS", "300"))
 _service_cache = {}
 _service_cache_lock = threading.Lock()
 
 
-def fetch_service(unique_identity):
+def fetch_service(unique_identity, max_age=None):
     """RTT's /rtt/service answer for one service, from the cache when it's
-    under SERVICE_CACHE_SECONDS old. Failures aren't cached."""
+    under max_age seconds old (SERVICE_CACHE_SECONDS if not given).
+    Failures aren't cached."""
+    max_age = SERVICE_CACHE_SECONDS if max_age is None else max_age
     now = time.monotonic()
     with _service_cache_lock:
         cached = _service_cache.get(unique_identity)
-    if cached and now - cached[0] < SERVICE_CACHE_SECONDS:
+    if cached and now - cached[0] < max_age:
         return cached[1]
 
     url = f"{RTT_BASE_URL}/rtt/service?{urlencode({'uniqueIdentity': unique_identity}, safe=':')}"
@@ -827,14 +834,15 @@ def fetch_service(unique_identity):
     with _service_cache_lock:
         _service_cache[unique_identity] = (fetched, payload)
         # Drop the ones too old to use, so the cache doesn't grow.
+        keep = max(SERVICE_CACHE_SECONDS, FAR_STOPS_CACHE_SECONDS)
         for stale in [k for k, (at, _) in _service_cache.items()
-                      if fetched - at >= SERVICE_CACHE_SECONDS]:
+                      if fetched - at >= keep]:
             del _service_cache[stale]
     return payload
 
 
 def fetch_calling_points(unique_identity, current_short_codes=None, to_short_codes=None,
-                         timetable_only=False):
+                         timetable_only=False, max_age=None):
     """Fetch the full stop-by-stop calling points for one service from
     RTT's /rtt/service lookup, keyed by its uniqueIdentity (e.g.
     "gb-nr:C82320:2026-07-26" - namespace:identity:departureDate, taken
@@ -844,7 +852,7 @@ def fetch_calling_points(unique_identity, current_short_codes=None, to_short_cod
     normalize_service_to_train): RTT never records it anywhere, so it
     isn't treated as held - its stops keep their timetabled times and each
     is marked timetableOnly for the panel to draw plainly."""
-    payload = fetch_service(unique_identity)
+    payload = fetch_service(unique_identity, max_age)
 
     service_block = payload.get("service", {}) if isinstance(payload, dict) else {}
     raw_locations = service_block.get("locations", []) if isinstance(service_block, dict) else []
@@ -1991,18 +1999,36 @@ def _route_from_args():
     return [c if re.fullmatch(r"[A-Z0-9]{2,8}", c) else None for c in codes]
 
 
-def is_timetable_only_on_board(unique_identity, from_code, to_code, arrivals=False):
-    """Whether the board for from_code > to_code has this service as a
-    timetable-only bus. Taken from the server's own board rather than
-    anything the page sends; False if that route isn't live."""
+def train_on_board(unique_identity, from_code, to_code, arrivals=False):
+    """This service as the board for from_code > to_code has it, from the
+    server's own board rather than anything the page sends; None if that
+    route isn't live or the train isn't on it."""
     if not (to_code if arrivals else from_code):
-        return False
+        return None
     board = get_board({"from": from_code or "", "to": to_code or "", "arrivals": arrivals}, create=False)
     if board is None:
-        return False
+        return None
     with board.lock:
-        return any(t.get("uniqueIdentity") == unique_identity and t.get("timetableOnly")
-                   for t in board.trains)
+        return next((dict(t) for t in board.trains if t.get("uniqueIdentity") == unique_identity), None)
+
+
+def is_timetable_only_on_board(unique_identity, from_code, to_code, arrivals=False):
+    """Whether the board for from_code > to_code has this service as a
+    timetable-only bus; False if that route isn't live."""
+    train = train_on_board(unique_identity, from_code, to_code, arrivals)
+    return bool(train and train.get("timetableOnly"))
+
+
+def stops_cache_seconds(train):
+    """How old an RTT answer a calling-points panel can use for this train
+    (from train_on_board): FAR_STOPS_CACHE_SECONDS while it's still
+    FAR_STOPS_MINUTES or more from leaving (or arriving), otherwise the
+    usual SERVICE_CACHE_SECONDS."""
+    if not train or not train.get("_scheduled_dt"):
+        return SERVICE_CACHE_SECONDS
+    expected = train["_scheduled_dt"] + timedelta(minutes=train.get("_delay_minutes") or 0)
+    minutes_away = (expected - _comparable_now(expected, _board_now())).total_seconds() / 60
+    return FAR_STOPS_CACHE_SECONDS if minutes_away >= FAR_STOPS_MINUTES else SERVICE_CACHE_SECONDS
 
 
 def show_arrival_here(points):
@@ -2034,12 +2060,13 @@ def api_calling_points(unique_identity):
     from_code, to_code = _route_from_args()
     arrivals = request.args.get("arrivals") == "1"
     try:
+        train = train_on_board(unique_identity, from_code, to_code, arrivals=arrivals)
         points = fetch_calling_points(
             unique_identity,
             current_short_codes=[from_code] if from_code else None,
             to_short_codes=[to_code] if to_code else None,
-            timetable_only=is_timetable_only_on_board(
-                unique_identity, from_code, to_code, arrivals=arrivals),
+            timetable_only=bool(train and train.get("timetableOnly")),
+            max_age=stops_cache_seconds(train),
         )
         if arrivals:
             show_arrival_here(points)
