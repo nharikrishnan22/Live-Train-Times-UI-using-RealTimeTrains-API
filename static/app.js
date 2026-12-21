@@ -1608,6 +1608,9 @@ function notifySnapshot(t, trainList, overrides = {}) {
     toldLate: isPlainDelayed(t) || (inferDelayMinutes(t) || 0) >= LATER_ALERT_MINUTES,
     toldNoTime: isPlainDelayed(t),
     fasterAlerted: faster ? [trainKey(faster)] : [],
+    // Arrival times only come while they're used (watching a train asks
+    // for them, but they can take a refresh): see checkWatchedTrains.
+    arrivalsKnown: Boolean(t.arrivalSort),
     ...overrides,
   };
 }
@@ -1693,7 +1696,13 @@ function checkWatchedTrains(trainList) {
     // even if it drops in and out of the margin as the times move.
     const faster = fasterTrainThan(t, trainList);
     const fasterKey = faster ? trainKey(faster) : null;
-    const fasterAlerted = prev.fasterAlerted || [];
+    // The first update with arrival times shows how things already were
+    // when the bell was pressed (or the times came back), so it isn't news:
+    // a faster train then is remembered without an alert.
+    const arrivalsKnown = Boolean(t.arrivalSort);
+    const arrivalsNew = arrivalsKnown && !prev.arrivalsKnown;
+    const fasterAlerted = [...(prev.fasterAlerted || [])];
+    if (arrivalsNew && fasterKey && !fasterAlerted.includes(fasterKey)) fasterAlerted.push(fasterKey);
     const shouldNotifyFaster = watched && fasterKey && !fasterAlerted.includes(fasterKey);
 
     const confirmationOnly = platformConfirmed && !platformValueChanged;
@@ -1731,6 +1740,7 @@ function checkWatchedTrains(trainList) {
       toldLate: t.status === "Delayed" && (prev.toldLate || lateAlert),
       toldNoTime: lateAlert ? noTime : prev.toldNoTime,
       fasterAlerted: shouldNotifyFaster ? [...fasterAlerted, fasterKey] : fasterAlerted,
+      arrivalsKnown,
     });
   });
 }
