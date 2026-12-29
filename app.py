@@ -31,6 +31,8 @@ from flask import Flask, jsonify, render_template, request
 from flask_socketio import SocketIO, join_room, leave_room
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+import journeys
+
 # Settings come from environment variables; a local .env file (gitignored)
 # fills in any that aren't set, which is how RTT_TOKEN is kept out of git.
 load_dotenv()
@@ -234,6 +236,27 @@ def has_live_data(temporal_data):
     return False
 
 
+
+
+def platform_of(location_metadata, is_cancelled):
+    """(platform, whether it's only planned) for a train at one stop, with
+    "—" if there's none to show.
+
+    Only "actual" is a confirmed platform. If it's missing, fall back to
+    "planned" but flag it as an estimate (ignore "forecast" entirely - it's
+    not reliable enough to present as a platform number). A train that's
+    cancelled here won't use any platform, so show none (as
+    realtimetrains.co.uk does) rather than its old planned one."""
+    platform = (location_metadata or {}).get("platform") or {}
+    if is_cancelled:
+        return "—", False
+    if platform.get("actual"):
+        return str(platform["actual"]), False
+    if platform.get("planned"):
+        return str(platform["planned"]), True
+    return "—", False
+
+
 def normalize_service_to_train(service, train_id, arriving=False):
     """Convert an RTT location service into the existing train payload shape.
 
@@ -323,27 +346,7 @@ def normalize_service_to_train(service, train_id, arriving=False):
     # A train that joined up on the way has come from more than one place.
     destination = " & ".join(ends) if arriving else (ends[0] if ends else "")
 
-    location_metadata = service.get("locationMetadata", {}) or {}
-    platform_metadata = location_metadata.get("platform", {}) or {}
-    platform_actual = platform_metadata.get("actual")
-    platform_planned = platform_metadata.get("planned")
-
-    # Only "actual" is a confirmed platform. If it's missing, fall back to
-    # "planned" but flag it as an estimate (ignore "forecast" entirely -
-    # it's not reliable enough to present as a platform number).
-    # A train that's cancelled here won't use any platform, so show none
-    # (as realtimetrains.co.uk does) rather than its old planned one.
-    platform_estimated = False
-    if is_cancelled:
-        platform = "—"
-    elif platform_actual:
-        platform = platform_actual
-    elif platform_planned:
-        platform = platform_planned
-        platform_estimated = True
-    else:
-        platform = "—"
-    platform = str(platform)
+    platform, platform_estimated = platform_of(service.get("locationMetadata"), is_cancelled)
 
     operator = schedule_metadata.get("operator", {}) or {}
     operator_code = operator.get("code")
@@ -682,7 +685,11 @@ def normalize_calling_point(location, now, current_short_codes=None, to_short_co
     is_current = bool(current_short_codes) and bool(set(short_codes) & set(current_short_codes))
     is_to_station = bool(to_short_codes) and bool(set(short_codes) & set(to_short_codes))
 
+    platform, platform_estimated = platform_of(location.get("locationMetadata"), is_cancelled)
+
     return {
+        "platform": platform,
+        "platformEstimated": platform_estimated,
         "station": loc_info.get("description") or "Unknown",
         "time": scheduled_dt.strftime("%H:%M") if scheduled_dt else "—",
         "liveTime": live_dt.strftime("%H:%M") if live_dt and not is_cancelled else None,
@@ -868,13 +875,18 @@ def fetch_calling_points(unique_identity, current_short_codes=None, to_short_cod
     # Before push_back_held_forecasts(), which goes by when RTT expected it.
     if not timetable_only:
         carry_delay_forward(points)
+    # The held checks below go by clock times alone, so one that isn't due to
+    # start until tomorrow would look like it's hours overdue. Nothing that
+    # hasn't started yet can be held.
+    starts = points[0]["_scheduled_dt"] if points else None
+    started = starts is None or starts <= _comparable_now(starts, now) or any(_reached(p) for p in points)
     for point in points:
         for internal in [key for key in point if key.startswith("_")]:
             del point[internal]
     if timetable_only:
         for point in points:
             point["timetableOnly"] = True
-    else:
+    elif started:
         push_back_held_forecasts(points, now)
     if points:
         points[0]["isOrigin"] = True
@@ -1876,6 +1888,332 @@ def boards_due(now=None):
         ]
 
 
+# --- Journeys with changes ---------------------------------------------------
+# Planning asks RTT for the trains between each pair of stations: two requests
+# a pair (when they leave, and when they arrive). After that only the trains
+# picked are looked up, one request each, on the timings in
+# journeys.LEG_REFRESHES.
+JOURNEY_WINDOW_MINUTES = 480
+# How long the list of trains between two stations is kept. It's only used to
+# pick from, so it needn't be fresh: the trains picked are looked up properly,
+# and passed over if they've been cancelled since.
+OPTIONS_CACHE_SECONDS = int(os.getenv("OPTIONS_CACHE_SECONDS", "900"))
+# How old a look-up can be when a train is picked.
+PICKED_CACHE_SECONDS = 300
+# Each journey is tracked for one browser tab, all from the one RTT allowance.
+MAX_ACTIVE_JOURNEYS = int(os.getenv("MAX_ACTIVE_JOURNEYS", "5"))
+_options_cache = {}
+_options_lock = threading.Lock()
+
+
+def fetch_options(from_code, to_code, start):
+    """The direct trains (and buses) leaving from_code for to_code in the
+    JOURNEY_WINDOW_MINUTES from start that you can get on and off, including
+    ones that are cancelled or have left. Two RTT requests, then cached."""
+    key = (from_code, to_code, start)
+    with _options_lock:
+        cached = _options_cache.get(key)
+    if cached and time.monotonic() - cached[0] < OPTIONS_CACHE_SECONDS:
+        return cached[1]
+
+    def query(window, **params):
+        params.update(timeFrom=start.strftime("%Y-%m-%dT%H:%M:%S"), timeWindow=str(window), detailed="true")
+        return rtt_get(f"{RTT_BASE_URL}/{RTT_NAMESPACE}/location?{urlencode(params)}", "location").get("services") or []
+
+    options = []
+    leaving = [s for s in query(JOURNEY_WINDOW_MINUTES, code=from_code, filterTo=to_code) if can_board(s)]
+    if leaving:
+        arrivals = {}
+        for service in query(JOURNEY_WINDOW_MINUTES + ARRIVALS_EXTRA_MINUTES, code=to_code, filterFrom=from_code):
+            if can_alight(service):
+                arrivals[(service.get("scheduleMetadata") or {}).get("uniqueIdentity")] = service["temporalData"]["arrival"]
+        for service in leaving:
+            train = normalize_service_to_train(service, 0)
+            arrival = arrivals.get(train["uniqueIdentity"])
+            if not train["uniqueIdentity"] or not arrival:
+                continue
+            due = parse_datetime(arrival.get("scheduleAdvertised")) or parse_datetime(arrival.get("scheduleInternal"))
+            if not due or not isinstance(service["temporalData"].get("departure"), dict):
+                continue
+            live, _ = _block_live_time(arrival, due)
+            options.append({
+                "uid": train["uniqueIdentity"], "from": from_code, "to": to_code,
+                "dep": journeys.local_time(train["_scheduled_dt"]), "arr": journeys.local_time(due),
+                "arrLive": journeys.local_time(live or due),
+                "cancelled": train["status"] == "Cancelled" or bool(arrival.get("isCancelled")),
+                "timetableOnly": train["timetableOnly"],
+                **{k: train[k] for k in ("destination", "operatorCode", "operatorName", "mode")},
+            })
+    with _options_lock:
+        now = time.monotonic()
+        _options_cache[key] = (now, options)
+        for stale in [k for k, (at, _) in _options_cache.items() if now - at >= OPTIONS_CACHE_SECONDS]:
+            del _options_cache[stale]
+    return options
+
+
+def look_up_leg(option, max_age):
+    """The latest on one picked train between its two stations: option (from
+    fetch_options) plus live times, status and stops."""
+    points = show_arrival_here(fetch_calling_points(
+        option["uid"], current_short_codes=[option["from"]], to_short_codes=[option["to"]],
+        timetable_only=option["timetableOnly"], max_age=max_age))
+    start = next((i for i, p in enumerate(points) if p.get("isCurrent")), None)
+    end = next((i for i, p in enumerate(points) if start is not None and i > start and p.get("isToStation")), None)
+    if end is None:
+        # It no longer goes between them at all, so it's as good as cancelled.
+        return {**option, "cancelled": True, "status": "Cancelled", "expected": "Cancelled", "depLive": option["dep"],
+                "arrLive": option["arr"], "departed": False, "arrived": False, "atPlatform": False,
+                "heldAt": None, "notReportedAt": None, "platform": "—", "platformEstimated": False, "points": []}
+    here, there = points[start], points[end]
+    dep = _clock_time_after(option["dep"], here["time"])
+    dep_live = _clock_time_after(dep, here.get("actual") or here.get("liveTime") or here["time"])
+    arr = _clock_time_after(dep, there.get("arrivalTime") or there["time"])
+    arr_live = _clock_time_after(arr, there.get("arrivalLiveTime") or arr.strftime("%H:%M"))
+    cancelled = "cancelled" in (here["status"], there["status"]) or bool(there.get("arrivalCancelled"))
+    departed = here["status"] == "departed" or any(_reached(p) for p in points[start + 1:])
+    held = _held_up_the_line(points, start) if here.get("heldDelayed") and not departed else None
+    up_the_line = held if held and held["index"] < start else None
+    if cancelled:
+        status = expected = "Cancelled"
+    elif option["timetableOnly"]:
+        status = expected = TIMETABLED
+    elif here.get("heldDelayed") and not departed:
+        status = expected = "Delayed"
+    else:
+        late = journeys.minutes_between(dep, dep_live)
+        status = "Delayed" if late > 0 else "On time"
+        expected = expected_text(status, dep, max(late, 0))
+    return {**option, "dep": dep, "depLive": dep_live, "arr": arr, "arrLive": arr_live,
+            "cancelled": cancelled, "departed": departed, "arrived": _reached(there),
+            "status": status, "expected": expected,
+            "atPlatform": bool(here.get("atPlatform")) and not departed,
+            "heldAt": up_the_line["station"] if up_the_line and up_the_line["standing"] else None,
+            "notReportedAt": up_the_line["station"] if up_the_line and not up_the_line["standing"] else None,
+            "platform": here["platform"], "platformEstimated": here["platformEstimated"],
+            "points": points[start:end + 1]}
+
+
+class NoTrainsError(RuntimeError):
+    """There's no way to make a journey as asked; the message says why."""
+
+
+class Journey:
+    """One browser tab's journey: the train picked for each leg and the latest
+    on each. As with a Board, a failed refresh leaves the last good times up
+    and the tab is told about the error."""
+
+    def __init__(self, sid, wanted, names, picks=()):
+        self.sid = sid
+        self.request = wanted
+        self.names = names
+        self.picks = list(picks)
+        self.codes = journeys.legs_of(wanted)
+        # Held through a refresh or change, so they happen one at a time.
+        self.lock = threading.RLock()
+        self.options = [None] * len(self.codes)
+        self.legs = []
+        self.changes = []
+        self.next_trains = None
+        # Set by the first refresh, which on_track_journey starts.
+        self.next_refresh = math.inf
+        self.refreshing = False
+
+    def name(self, code):
+        return self.names.get(code) or code
+
+    def ready(self, i, legs):
+        """When they could be on a train for leg i, given the ones before."""
+        if not i:
+            return self.request["leaving"]
+        return legs[i - 1]["arrLive"] + timedelta(minutes=self.request["min"][i - 1])
+
+    def plan(self, i, legs, after=None):
+        """legs up to i, plus a train for each leg from there on. after is for
+        a first train that has to leave later than that."""
+        legs = list(legs[:i])
+        for n in range(i, len(self.codes)):
+            ready = max(self.ready(n, legs), after) if after and n == i else self.ready(n, legs)
+            # From an hour or two before for the first train, to offer the
+            # ones before it. On the hour, so going back and forth between
+            # trains doesn't keep asking RTT.
+            start = journeys.floor_hour(ready if n else self.request["leaving"] - timedelta(hours=1))
+            options = fetch_options(*self.codes[n], start)
+            wanted = self.picks[n] if n < len(self.picks) else None
+            leg = next((look_up_leg(o, PICKED_CACHE_SECONDS) for o in options if o["uid"] == wanted), None)
+            while leg is None:
+                option = journeys.pick_train(options, ready, first=not n)
+                if option is None:
+                    break
+                leg = look_up_leg(option, PICKED_CACHE_SECONDS)
+                if leg["cancelled"]:
+                    options = [{**o, "cancelled": True} if o is option else o for o in options]
+                    leg = None
+            if leg is None:
+                a, b = (self.name(code) for code in self.codes[n])
+                raise NoTrainsError(f"No direct trains from {a} to {b} in the 6 hours after {ready.strftime('%H:%M')}.")
+            self.options[n] = options
+            legs.append(leg)
+        return legs
+
+    def refresh(self):
+        self._run(self._update)
+
+    def change(self, i, by):
+        self._run(lambda: self._change(i, by))
+
+    def _run(self, work):
+        """Do some work on the journey, then send the tab the result."""
+        with self.lock:
+            self.refreshing = True
+            try:
+                feed = {"error": None, "retryAfter": None, "retryTotal": None}
+                try:
+                    if not RTT_TOKEN:
+                        raise NoTrainsError(NO_TOKEN_MESSAGE)
+                    work()
+                    self._assess()
+                    self.next_refresh = time.monotonic() + self._wait()
+                except NoTrainsError as exc:
+                    self._emit("journey_error", {"message": str(exc)})
+                    if not self.legs:
+                        drop_journey(self.sid, self)
+                        return
+                except Exception as exc:
+                    log.warning("[journey] refresh failed: %s", exc)
+                    limited = isinstance(exc, RttRateLimitedError)
+                    feed["error"] = RATE_LIMIT_MESSAGE if limited else REFRESH_ERROR_MESSAGE
+                    if limited:
+                        feed.update(retryAfter=round(rate_limit_remaining(), 1), retryTotal=exc.retry_after)
+                    self.next_refresh = time.monotonic() + next_refresh_delay(limited)
+                self._emit("journey_update", {**self.payload(), **feed})
+            finally:
+                self.refreshing = False
+
+    def _emit(self, event, data):
+        # Not if the tab has moved on to something else meanwhile.
+        with journeys_lock:
+            current = active_journeys.get(self.sid) is self
+        if current:
+            socketio.emit(event, data, to=self.sid)
+
+    def _update(self):
+        if not self.legs:
+            self.legs = self.plan(0, [])
+            self.picks = []
+            return
+        now = datetime.now()
+        # A little under the time between look-ups, so each one is due when
+        # the refresh for it comes round.
+        self.legs = [leg if (every := journeys.leg_refresh_seconds(leg, now)) is None
+                     else look_up_leg(leg, every - 5) for leg in self.legs]
+
+    def _change(self, i, by):
+        if not self.legs:
+            return
+        if by == 0:
+            if self.next_trains and self.next_trains[0] == i:
+                self.legs = self.next_trains[1]
+            return
+        option = self._neighbour(i, by)
+        if option is None:
+            raise NoTrainsError("There isn't one that fits the rest of your journey.")
+        options = list(self.options)
+        try:
+            self.legs = self.plan(i + 1, self.legs[:i] + [look_up_leg(option, PICKED_CACHE_SECONDS)])
+        except Exception:
+            self.options = options
+            raise
+
+    def _neighbour(self, i, by):
+        """The train before or after leg i's, if they could still catch it."""
+        if self.legs[i]["departed"] or not self.options[i]:
+            return None
+        now = datetime.now()
+        earliest = max(now, self.ready(i, self.legs)) if i else now
+        return journeys.neighbour(self.options[i], self.legs[i]["uid"], by, earliest.replace(second=0, microsecond=0))
+
+    def _assess(self):
+        """Work out each change, and what to take instead of a missed train."""
+        self.changes = journeys.assess(self.legs, self.request)
+        self.next_trains = None
+        i = next((n for n, c in enumerate(self.changes) if c and c["state"] == "missed"), None)
+        if i is None:
+            return
+        options = list(self.options)
+        try:
+            now = datetime.now().replace(second=0, microsecond=0)
+            after = now if i else max(now, self.legs[0]["dep"] + timedelta(minutes=1))
+            self.next_trains = (i, self.plan(i, self.legs, after))
+        except NoTrainsError:
+            pass
+        finally:
+            # Still showing the missed train, so keep its list: Earlier and
+            # Later go by that.
+            self.options = options
+
+    def _wait(self):
+        now = datetime.now()
+        waits = [w for w in (journeys.leg_refresh_seconds(leg, now) for leg in self.legs) if w]
+        # All there: nothing left to look up.
+        return next_refresh_delay(False, min(waits)) if waits else math.inf
+
+    def payload(self):
+        def clock(dt):
+            return dt.strftime("%H:%M")
+
+        def leg_payload(i, leg):
+            return {
+                **{k: leg[k] for k in ("destination", "operatorCode", "operatorName", "mode", "status", "expected",
+                                       "atPlatform", "heldAt", "notReportedAt", "departed", "arrived", "cancelled",
+                                       "timetableOnly", "platform", "platformEstimated", "points")},
+                # Its times are still to come, today or another day.
+                "upcoming": leg["depLive"] > datetime.now(),
+                "uniqueIdentity": leg["uid"], "time": clock(leg["dep"]),
+                "from": self.name(leg["from"]), "to": self.name(leg["to"]),
+                "arrival": clock(leg["arrLive"]), "leaves": clock(leg["depLive"]),
+                "minutes": journeys.minutes_between(leg["dep"], leg["arr"]),
+                "canEarlier": self._neighbour(i, -1) is not None, "canLater": self._neighbour(i, 1) is not None,
+            }
+
+        changes = [dict(c) if c else None for c in self.changes]
+        if self.next_trains:
+            i, legs = self.next_trains
+            changes[i]["next"] = {"time": clock(legs[i]["dep"]), "to": self.name(legs[-1]["to"]),
+                                  "arrival": clock(legs[-1]["arrLive"])}
+        stations, out = self.request["stations"], self.request["out"]
+        return {
+            "request": {"stations": [{"code": c, "name": self.name(c)} for c in stations],
+                        "out": [{"code": c, "name": self.name(c)} if c else None for c in out],
+                        "min": self.request["min"], "leaving": clock(self.request["leaving"]),
+                        "leavingAt": self.request["leaving"].isoformat()},
+            "legs": [leg_payload(i, leg) for i, leg in enumerate(self.legs)],
+            "changes": changes,
+            # The day the first train leaves.
+            "date": self.legs[0]["dep"].date().isoformat() if self.legs else None,
+            "minutes": (journeys.minutes_between(self.legs[0]["dep"], self.legs[-1]["arrLive"])
+                        if self.legs and not any(c and c["state"] == "missed" for c in self.changes) else None),
+        }
+
+
+journeys_lock = threading.RLock()
+# Each tab's journey, by Socket.IO sid.
+active_journeys = {}
+
+
+def drop_journey(sid, journey=None):
+    """Stop tracking a tab's journey (only if it's still this one, if given)."""
+    with journeys_lock:
+        if journey is None or active_journeys.get(sid) is journey:
+            active_journeys.pop(sid, None)
+
+
+def journeys_due():
+    now = time.monotonic()
+    with journeys_lock:
+        return [j for j in active_journeys.values() if j.next_refresh <= now and not j.refreshing]
+
+
 # The refresh loop's heartbeat. If it hasn't ticked for LOOP_STALE_SECONDS
 # (it died, got stuck, or was never started in this process - e.g. started
 # in a parent process that then forked), ensure_refresh_loop() starts a new
@@ -1909,6 +2247,8 @@ def tick(generation):
         try:
             for board in boards_due():
                 socketio.start_background_task(board.refresh)
+            for journey in journeys_due():
+                socketio.start_background_task(journey.refresh)
             _drop_idle_boards()
         except Exception:
             log.exception("[tick] refresh pass failed")
@@ -1944,6 +2284,7 @@ class RateLimiter:
 
 calling_points_limiter = RateLimiter(int(os.getenv("CALLING_POINTS_PER_MINUTE", "30")), 60)
 route_change_limiter = RateLimiter(int(os.getenv("ROUTE_CHANGES_PER_MINUTE", "10")), 60)
+journey_limiter = RateLimiter(int(os.getenv("JOURNEY_CHANGES_PER_MINUTE", "20")), 60)
 arrivals_limiter = RateLimiter(int(os.getenv("ARRIVALS_REQUESTS_PER_MINUTE", "6")), 60)
 
 
@@ -1961,7 +2302,7 @@ def security_headers(response):
 
 @app.route("/")
 def index():
-    return render_template("index.html")
+    return render_template("index.html", max_changes=journeys.MAX_CHANGES)
 
 
 @app.route("/healthz")
@@ -2148,6 +2489,9 @@ def on_connect(auth=None):
     # Started here as well as in wsgi.py, so the refreshes run however
     # the server was started (e.g. `gunicorn app:app`). Only starts once.
     start_background_thread()
+    # On the Journey tab, the page asks for its journey itself.
+    if isinstance(auth, dict) and auth.get("journey") is True:
+        return
     route = None
     if isinstance(auth, dict) and auth.get("route"):
         route, _ = _clean_route(auth["route"])
@@ -2161,6 +2505,7 @@ def on_connect(auth=None):
 @socketio.on("disconnect")
 def on_disconnect(*_args):
     unwatch(request.sid)
+    drop_journey(request.sid)
 
 
 @socketio.on("needs_arrivals")
@@ -2204,8 +2549,70 @@ def on_set_route(data):
     if error:
         socketio.emit("route_error", {"message": error}, to=request.sid)
         return
+    drop_journey(request.sid)
     if not _show_route(request.sid, route):
         socketio.emit("route_error", {"message": BUSY_MESSAGE}, to=request.sid)
+
+
+def leave_board(sid):
+    """Take a tab off its board, which stops refreshing once nobody's on it."""
+    with boards_lock:
+        key = viewer_routes.get(sid)
+    unwatch(sid)
+    if key:
+        leave_room(_key_room(key), sid=sid)
+
+
+@socketio.on("leave_board")
+def on_leave_board(*_args):
+    """This tab isn't showing a board or a journey any more, so stop asking
+    RTT about them for it."""
+    leave_board(request.sid)
+    drop_journey(request.sid)
+
+
+@socketio.on("track_journey")
+def on_track_journey(data):
+    """This tab wants a journey tracked (see journeys.clean_request). "picks"
+    are the trains it had, when it's coming back after a reconnect."""
+    sid = request.sid
+    if not route_change_limiter.allow(sid):
+        socketio.emit("journey_error", {"message": "Too many changes - wait a moment and try again."}, to=sid)
+        return
+    names = {s["shortCode"].upper(): s["description"] for s in get_stops()}
+    wanted, error = journeys.clean_request(data, names, datetime.now())
+    if error:
+        socketio.emit("journey_error", {"message": error}, to=sid)
+        return
+    picks = data.get("picks")
+    picks = [p for p in picks if isinstance(p, str) and UNIQUE_IDENTITY_RE.match(p)] if isinstance(picks, list) else []
+    leave_board(sid)
+    with journeys_lock:
+        active_journeys.pop(sid, None)
+        if len(active_journeys) >= MAX_ACTIVE_JOURNEYS:
+            socketio.emit("journey_error", {"message": BUSY_MESSAGE}, to=sid)
+            return
+        journey = active_journeys[sid] = Journey(sid, wanted, names, picks)
+    socketio.start_background_task(journey.refresh)
+
+
+@socketio.on("change_journey")
+def on_change_journey(data):
+    """Swap one train of this tab's journey: {"leg": n, "by": -1 or 1} for the
+    one before or after it, or {"leg": n, "by": 0} for the one suggested when
+    it can't be caught."""
+    data = data if isinstance(data, dict) else {}
+    leg, by = data.get("leg"), data.get("by")
+    with journeys_lock:
+        journey = active_journeys.get(request.sid)
+    if journey is None or type(leg) is not int or type(by) is not int or by not in (-1, 0, 1):
+        return
+    if not 0 <= leg < len(journey.codes):
+        return
+    if not journey_limiter.allow(request.sid):
+        socketio.emit("journey_error", {"message": "Too many changes - wait a moment and try again."}, to=request.sid)
+        return
+    socketio.start_background_task(journey.change, leg, by)
 
 
 def start_background_thread():

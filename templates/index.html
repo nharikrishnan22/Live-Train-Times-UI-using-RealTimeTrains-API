@@ -32,6 +32,7 @@
           </div>
           <p class="notify-panel-hint">
             Tap the bell on a train to get alerted if it's 5 or more minutes late, or cancelled.
+            On a journey, one bell covers every train and change.
           </p>
         </div>
       </div>
@@ -45,6 +46,7 @@
     <div class="board-toggle" id="board-toggle" role="group" aria-label="Show">
       <button type="button" data-board="dep" aria-pressed="true">Departures</button>
       <button type="button" data-board="arr" aria-pressed="false">Arrivals</button>
+      <button type="button" data-board="jny" aria-pressed="false">Journey</button>
     </div>
     <form id="route-form" class="route-form" autocomplete="off">
       <div class="route-field">
@@ -66,6 +68,14 @@
       <button type="submit" class="update-btn" id="update-btn">Show departures</button>
     </form>
     <p class="route-error hidden" id="route-error"></p>
+    <form id="journey-form" class="route-form journey-form" autocomplete="off" data-max-changes="{{ max_changes }}">
+      <div id="journey-rows"></div>
+      <div class="journey-actions">
+        <button type="button" class="journey-link" id="journey-add">+ Add a change</button>
+        <button type="submit" class="update-btn">Track journey</button>
+      </div>
+    </form>
+    <p class="route-error hidden" id="journey-error" role="alert"></p>
   </section>
 
   <!-- Board controls: order (leaving/arriving first) and operator filter.
@@ -100,6 +110,8 @@
       <p class="loading">Connecting to live feed…</p>
     </div>
   </main>
+
+  <section class="board-wrap journey-wrap" id="journey" aria-label="Your journey"></section>
 
   <p id="pip-fallback" class="fallback hidden">
     Document Picture-in-Picture isn't supported in this browser. Try the
@@ -177,6 +189,7 @@
 
   <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.5/socket.io.min.js"></script>
   <script src="{{ url_for('static', filename='app.js') }}"></script>
+  <script src="{{ url_for('static', filename='journey.js') }}"></script>
   <script src="{{ url_for('static', filename='pip.js') }}"></script>
 </body>
 </html>

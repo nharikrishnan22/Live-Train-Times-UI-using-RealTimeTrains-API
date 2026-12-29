@@ -34,6 +34,10 @@ function buildPipDocument(pipWin) {
 }
 
 function renderPip(container) {
+  if (window.Journey.active) {
+    window.Journey.renderPip(container);
+    return;
+  }
   window.renderTrainsInto(window.TrainTracker.trains, container, true, window.TrainTracker.lastError);
 }
 

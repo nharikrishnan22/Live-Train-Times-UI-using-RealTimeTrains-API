@@ -1280,13 +1280,28 @@ function saveRoute(route) {
   }
 }
 
-const socket = io({ auth: (cb) => cb({ route: savedRoute() }) });
+// The Journey tab's journey (see journey.js), and whether this browser tab was
+// last on it: then it asks for that when it connects, not for a board.
+const JOURNEY_STORAGE_KEY = "train-tracker-journey";
+
+function savedJourney() {
+  try {
+    return JSON.parse(sessionStorage.getItem(JOURNEY_STORAGE_KEY) || "null") || {};
+  } catch (err) {
+    return {};
+  }
+}
+
+const socket = io({
+  auth: (cb) => cb(savedJourney().active ? { journey: true } : { route: savedRoute() }),
+});
 
 socket.on("connect", () => {
   console.log("Connected to live train feed");
 });
 
 socket.on("train_update", (data) => {
+  if (window.Journey.active) return; // sent just before switching to that tab
   const tracker = window.TrainTracker;
   if (data.route) tracker.dataRoute = data.route;
   if (tracker.pendingRoute) {
@@ -1627,7 +1642,7 @@ function rememberFasterTrains() {
   });
 }
 
-function checkWatchedTrains(trainList) {
+function checkWatchedTrains(trainList, isWatched = (key) => NotifySettings.watchedIds.has(key)) {
   trainList = trainList || [];
   trainList.forEach((t) => {
     const idKey = trainKey(t);
@@ -1636,7 +1651,7 @@ function checkWatchedTrains(trainList) {
       notifyMemory.set(idKey, notifySnapshot(t, trainList));
       return;
     }
-    const watched = NotifySettings.watchedIds.has(idKey);
+    const watched = isWatched(idKey);
 
     // At the platform: alert once when the train arrives at it, and once if
     // it's then held there past its departure time (the arrival alert covers
@@ -2320,11 +2335,16 @@ document.getElementById("swap-btn").addEventListener("click", () => {
 // and can be left blank for anywhere.
 const boardToggle = document.getElementById("board-toggle");
 
+function showPressedTab() {
+  const tab = window.Journey.active ? "jny" : arrivalsMode ? "arr" : "dep";
+  boardToggle.querySelectorAll("button").forEach((btn) => {
+    btn.setAttribute("aria-pressed", String(btn.dataset.board === tab));
+  });
+}
+
 function setArrivalsMode(on) {
   arrivalsMode = on;
-  boardToggle.querySelectorAll("button").forEach((btn) => {
-    btn.setAttribute("aria-pressed", String((btn.dataset.board === "arr") === on));
-  });
+  showPressedTab();
   document.getElementById("from-label").textContent = on ? "Arriving at" : "From";
   document.getElementById("to-label").textContent = on ? "From" : "To";
   document.getElementById("update-btn").textContent = on ? "Show arrivals" : "Show departures";
@@ -2347,11 +2367,21 @@ function flipBoard() {
 // Shows the other board straight away, if there's a station to show.
 boardToggle.addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-board]");
-  if (!btn || (btn.dataset.board === "arr") === arrivalsMode) return;
-  flipBoard();
+  if (!btn || btn.getAttribute("aria-pressed") === "true") return;
   routeError.classList.add("hidden");
-  if (fromField.codeInput.value) routeForm.requestSubmit();
-  else refreshViews();
+  if (btn.dataset.board === "jny") {
+    window.Journey.open();
+    return;
+  }
+  const wasJourney = window.Journey.active;
+  if (wasJourney) window.Journey.close();
+  if ((btn.dataset.board === "arr") !== arrivalsMode) flipBoard();
+  if (fromField.codeInput.value) {
+    routeForm.requestSubmit();
+  } else {
+    if (wasJourney) window.TrainTracker.noRoute = true;
+    refreshViews();
+  }
 });
 
 const routeForm = document.getElementById("route-form");
@@ -2472,6 +2502,9 @@ socket.on("route_updated", () => sendArrivalNeed(true));
 window.TrainTracker.onUpdate(() => sendArrivalNeed());
 
 loadStops();
+
+// Replaced by journey.js, which loads next.
+window.Journey = window.Journey || { active: Boolean(savedJourney().active) };
 
 // Expose the render function for pip.js to reuse
 window.renderTrainsInto = renderTrains;

@@ -2,7 +2,7 @@
 
 ![Live departures from London Kings Cross](screenshots/board.png)
 
-A live departures and arrivals board for UK trains. Users can see which train gets there soonest. It only shows direct trains. Tap the bell on a train to get desktop alerts when it's delayed or changes platform, or when a faster train turns up. Open the
+A live departures and arrivals board for UK trains. Users can see which train gets there soonest. The boards only show direct trains; the Journey tab tracks a trip with a change. Tap the bell on a train to get desktop alerts when it's delayed or changes platform, or when a faster train turns up. Open the
 mini player to keep your trains floating above your other windows.
 
 ![The mini player floating above other windows](screenshots/pip.png)
@@ -21,6 +21,7 @@ mini player to keep your trains floating above your other windows.
 
 *   **Live Updates:** The board updates on its own as new data comes in, pushed to the browser over Socket.IO.
 *   **Arrivals:** Switch to *Arrivals* to see trains due at a station, from anywhere or from one station you pick.
+*   **Journeys:** Switch to *Journey* to track a trip with a change, or one train by its time. Say where you change and the least time you need. It picks the trains, warns you when a delay makes the change short, and suggests the next train if you'd miss it. The next train can leave from a different station, such as arriving at London Paddington and leaving from London Kings Cross. One bell covers the whole journey.
 *   **Recent Searches:** Click into *From* to go back to one of your last three journeys or last three stations, or into *Arriving at* for your last three arrivals stations.
 *   **All Departures:** Leave *To* blank to see every departure from a station, wherever they're going.
 *   **Stops:** Click to expand a train card and see every stop with predicted arrival times.
@@ -67,6 +68,7 @@ python -m unittest discover -s tests
 ```
 train-tracker/
 ├── app.py                # Flask + Socket.IO backend, RTT API integration
+├── journeys.py           # Picks trains for a journey and checks its changes
 ├── wsgi.py               
 ├── render.yaml           
 ├── .env.example          # Settings template (copy to .env)
@@ -76,6 +78,7 @@ train-tracker/
 ├── static/
 │   ├── style.css         # Styles, shared by main page + PiP window
 │   ├── app.js            # Socket.IO client, board rendering, shared state
+│   ├── journey.js        # Journey tab
 │   ├── pip.js            # Document Picture-in-Picture logic
 │   └── operators/        # Operator logos, one SVG per operator code
 ├── screenshots/          
@@ -99,8 +102,8 @@ early. It calls:
 
 | Endpoint | Used for |
 | --- | --- |
-| `GET /gb-nr/location` | The departures or arrivals board, with query parameters such as `code` and `timeWindow` |
-| `GET /rtt/service` | All of a train's stops, looked up by its `uniqueIdentity` |
+| `GET /gb-nr/location` | The departures or arrivals board, and the trains to pick from for a journey, with query parameters such as `code` and `timeWindow` |
+| `GET /rtt/service` | All of a train's stops, looked up by its `uniqueIdentity`. A journey uses it to follow each of its trains |
 | `GET /data/stops` | The station list behind the From and To boxes |
 
 The backend converts each RTT service entry into the payload the board
