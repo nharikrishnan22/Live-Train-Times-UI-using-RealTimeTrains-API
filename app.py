@@ -2191,7 +2191,7 @@ class Journey:
             "changes": changes,
             # The day the first train leaves.
             "date": self.legs[0]["dep"].date().isoformat() if self.legs else None,
-            "minutes": (journeys.minutes_between(self.legs[0]["dep"], self.legs[-1]["arrLive"])
+            "minutes": (journeys.minutes_between(self.legs[0]["dep"], self.legs[-1]["arr"])
                         if self.legs and not any(c and c["state"] == "missed" for c in self.changes) else None),
         }
 

@@ -154,6 +154,12 @@ class PlanningTests(JourneyTestCase):
         self.track("KGX", "YRK")
         self.assertEqual((self.times(), self.update()["changes"]), (["15:30"], [None]))
 
+    def test_journey_time_is_the_timetabled_one_when_late(self):
+        self.rtt.late = {"E1530": 19}
+        self.track("KGX", "YRK")
+        update = self.update()
+        self.assertEqual((update["legs"][0]["arrival"], update["minutes"], update["legs"][0]["minutes"]), ("17:47", 118, 118))
+
     def test_connection_that_arrives_first_not_leaves_first(self):
         self.track("KGX", "YRK", "LDS")
         self.assertEqual(self.times()[1], "18:07")
