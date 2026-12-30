@@ -10,9 +10,6 @@ from datetime import datetime, timedelta
 # The most changes a journey can have. Everything below works with any
 # number, but each one costs more RTT requests.
 MAX_CHANGES = 3
-# A leaving time further back than this means tomorrow's; anything closer is
-# a train they may already be on.
-EARLIER_TODAY_HOURS = 4
 CODE_RE = re.compile(r"[A-Z0-9]{2,8}")
 
 
@@ -25,16 +22,12 @@ def floor_hour(dt):
     return dt.replace(minute=0, second=0, microsecond=0)
 
 
-def resolve_leaving(hhmm, now):
-    """The date and time meant by a clock time typed into the form: today's,
-    or tomorrow's once today's is more than EARLIER_TODAY_HOURS ago."""
+def resolve_leaving(hhmm, day, now):
+    """The date and time meant by the form's clock time and day: "today" or
+    "tomorrow"."""
     hour, minute = (int(part) for part in hhmm.split(":"))
     leaving = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if now - leaving > timedelta(hours=EARLIER_TODAY_HOURS):
-        leaving += timedelta(days=1)
-    elif leaving - now > timedelta(hours=24 - EARLIER_TODAY_HOURS):
-        leaving -= timedelta(days=1)  # just after midnight, for a train just before it
-    return leaving
+    return leaving + timedelta(days=1) if day == "tomorrow" else leaving
 
 
 def clean_request(data, names, now):
@@ -82,7 +75,7 @@ def clean_request(data, names, now):
     if leaving is None:
         if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(data.get("leaving") or "")):
             return None, "Enter a leaving time."
-        leaving = resolve_leaving(data["leaving"], now)
+        leaving = resolve_leaving(data["leaving"], data.get("day"), now)
 
     request = {"stations": stations, "out": out, "min": minutes, "leaving": leaving}
     if any(a == b for a, b in legs_of(request)):

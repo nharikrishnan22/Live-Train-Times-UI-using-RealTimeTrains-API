@@ -1353,7 +1353,8 @@ body {
   flex: 0 0 112px;
 }
 
-.journey-small input {
+.journey-small input,
+.journey-small select {
   height: 38px;
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -1364,7 +1365,13 @@ body {
   outline: none;
 }
 
-.journey-small input:focus {
+.journey-small select {
+  width: 100%;
+  background: var(--card-bg);
+}
+
+.journey-small input:focus,
+.journey-small select:focus {
   border-color: var(--mint);
 }
 
@@ -1608,6 +1615,19 @@ body {
 
   .route-field.journey-small {
     flex-basis: 96px;
+  }
+
+  /* The station on its own line, with the day and time sharing the next. */
+  .journey-first-row {
+    flex-wrap: wrap;
+  }
+
+  .journey-first-row .route-field {
+    flex: 1 0 100%;
+  }
+
+  .journey-first-row .route-field.journey-small {
+    flex: 1 1 0;
   }
 
   .journey-card {

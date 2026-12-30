@@ -106,12 +106,12 @@ class JourneyTestCase(unittest.TestCase):
         app._options_cache.clear()
         app.active_journeys.clear()
 
-    def track(self, *stations, out=None, minutes=None, leaving="15:30", picks=()):
+    def track(self, *stations, out=None, minutes=None, leaving="15:30", day="today", picks=()):
         changes = len(stations) - 2
         with patch.object(journeys, "MAX_CHANGES", 4):
             wanted, error = journeys.clean_request(
                 {"stations": list(stations), "out": out or [None] * changes, "min": minutes or [10] * changes,
-                 "leaving": leaving}, NAMES, self.rtt.now)
+                 "leaving": leaving, "day": day}, NAMES, self.rtt.now)
         self.assertIsNone(error)
         journey = app.active_journeys["tab"] = app.Journey("tab", wanted, NAMES, picks)
         journey.refresh()
@@ -185,7 +185,7 @@ class PlanningTests(JourneyTestCase):
     def test_tomorrows_train_isnt_overdue(self):
         # Asked the evening before: by the clock alone 15:30 looks long gone.
         self.rtt.now = at("22:18") - timedelta(days=1)
-        self.track("KGX", "YRK", "SCA")
+        self.track("KGX", "YRK", "SCA", day="tomorrow")
         update = self.update()
         self.assertEqual([(l["time"], l["status"], l["arrival"]) for l in update["legs"]],
                          [("15:30", "On time", "17:28"), ("17:42", "On time", "18:31")])
@@ -410,9 +410,11 @@ class RequestCleaningTests(unittest.TestCase):
         self.assertIsNotNone(journeys.clean_request(None, NAMES, self.NOW)[1])
 
     def test_which_day(self):
-        self.assertEqual(journeys.resolve_leaving("14:00", self.NOW), at("14:00"))
-        self.assertEqual(journeys.resolve_leaving("08:00", self.NOW), at("08:00") + timedelta(days=1))
-        self.assertEqual(journeys.resolve_leaving("23:50", at("00:10")), at("23:50") - timedelta(days=1))
+        for day, days in (("today", 0), ("tomorrow", 1), (None, 0)):
+            for leaving in ("08:00", "23:50"):
+                self.assertEqual(self.clean(day=day, leaving=leaving)[0]["leaving"], at(leaving) + timedelta(days=days))
+        # The last day of a month.
+        self.assertEqual(journeys.resolve_leaving("08:00", "tomorrow", datetime(2026, 12, 31, 15)), datetime(2027, 1, 1, 8))
         self.assertEqual(self.clean(leavingAt=f"{DAY}T09:00:00")[0]["leaving"], at("09:00"))
 
 

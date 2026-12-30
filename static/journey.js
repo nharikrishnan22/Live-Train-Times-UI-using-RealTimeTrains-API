@@ -68,6 +68,7 @@
       ],
       out: [],
       min: [],
+      day: "today",
       leaving: `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`,
     };
   }
@@ -96,6 +97,17 @@
     return wrap;
   }
 
+  function dayField() {
+    const wrap = el("div", "route-field journey-small");
+    const label = el("label", "", "Leaving");
+    const select = el("select");
+    select.id = label.htmlFor = "journey-day";
+    select.append(new Option("Today", "today"), new Option("Tomorrow", "tomorrow"));
+    select.value = form.day === "tomorrow" ? "tomorrow" : "today";
+    wrap.append(label, select);
+    return wrap;
+  }
+
   function removeButton(label, data) {
     const btn = button("journey-remove", "✕", data);
     btn.setAttribute("aria-label", label);
@@ -112,10 +124,11 @@
       fields.push(`journey-station-${i}`);
       row.append(stationField(`journey-station-${i}`, via ? "Change at" : i ? "To" : "From", station));
       if (i === 0) {
-        const { wrap, input } = field("journey-leaving", "Leaving", "journey-small");
+        row.classList.add("journey-first-row");
+        const { wrap, input } = field("journey-leaving", "Time", "journey-small");
         input.type = "time";
         input.value = form.leaving;
-        row.append(wrap);
+        row.append(dayField(), wrap);
       }
       rowsEl.append(row);
       if (!via) return;
@@ -144,6 +157,7 @@
     form.stations = form.stations.map((_, i) => station(`journey-station-${i}`));
     form.out = form.out.map((out, i) => out && station(`journey-out-${i + 1}`));
     form.min = form.min.map((_, i) => value(`journey-min-${i + 1}`));
+    form.day = value("journey-day");
     form.leaving = value("journey-leaving");
   }
 
@@ -178,6 +192,7 @@
       stations: form.stations.map((s) => s.code),
       out: form.out.map((s) => s && s.code),
       min: form.min.map(Number),
+      day: form.day,
       leaving: form.leaving,
     };
     latest = null;
