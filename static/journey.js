@@ -8,7 +8,7 @@
   const errorEl = document.getElementById("journey-error");
   const resultEl = document.getElementById("journey");
   const MAX_CHANGES = Number(formEl.dataset.maxChanges);
-  const DEFAULT_CHANGE_MINUTES = 10;
+  const DEFAULT_CHANGE_MINUTES = 5;
   const WARNING_SVG = `<svg class="journey-warning" viewBox="0 0 24 24" fill="none" aria-hidden="true">
     <path d="M12 4 2.8 20h18.4L12 4Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
     <path d="M12 10v4.5M12 17v.3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`;
@@ -64,11 +64,10 @@
     return {
       stations: [
         { code: route.from || "", name: (route.from && route.fromDescription) || "" },
-        blank(),
         { code: route.to || "", name: (route.to && route.toDescription) || "" },
       ],
-      out: [null],
-      min: [String(DEFAULT_CHANGE_MINUTES)],
+      out: [],
+      min: [],
       leaving: `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`,
     };
   }
@@ -281,6 +280,12 @@
     return icon;
   }
 
+  // Whether a train's stops are showing.
+  const isOpen = (leg) => openStops.has(leg.uniqueIdentity)
+    && (leg.points.length > 2 || leg.before.length > 0 || leg.after.length > 0);
+
+  const isReached = (point) => ["departed", "arrived"].includes(point.status) || point.atPlatform || point.hasArrived;
+
   function buildLeg(leg, i) {
     const section = el("section", "journey-leg");
     const head = el("div", "journey-head");
@@ -288,21 +293,30 @@
     dest.prepend(el("span", "card-from", "to "));
     head.append(legIcon(leg), dest, legStatus(leg));
 
-    const points = pointsOf(leg);
+    const open = isOpen(leg);
+    // The line covers every stop once they're showing, otherwise just theirs.
+    let points = pointsOf(leg);
+    let [before, after] = open ? [leg.before, leg.after] : [[], []];
+    // The line places the train by clock times alone, so without this one for
+    // tomorrow could look like it's on its way. One that's been recorded at an
+    // earlier stop is on its way, so it's placed if that stop is showing.
+    if (leg.upcoming && !before.some(isReached)) {
+      [before, points, after] = [before, points, after].map((part) => part.map((p) => ({ ...p, noClock: true })));
+    }
     const between = points.slice(1, -1);
-    const open = openStops.has(leg.uniqueIdentity) && between.length > 0;
     const list = el("ul", `calling-points${open ? "" : " journey-collapsed"}`);
 
     // Marked as "empty" so applyProgressLineColor gives it no dot.
     const middle = el("li", "calling-point journey-middle calling-points-empty");
     middle.append(el("div", "calling-point-times", duration(leg.minutes)));
     const controls = el("div", "journey-controls");
-    if (between.length) {
+    const about = el("span", "journey-about");
+    controls.append(about);
+    if (!between.length) about.append(el("span", "", "This train is direct"));
+    if (between.length || leg.before.length || leg.after.length) {
       const stops = button("journey-link", `${open ? "Hide" : "View"} stops`, { stops: leg.uniqueIdentity });
       stops.setAttribute("aria-expanded", String(open));
-      controls.append(stops);
-    } else {
-      controls.append(el("span", "", "This train is direct"));
+      about.append(stops);
     }
     const pick = el("span", "journey-pick");
     [["Earlier", -1, leg.canEarlier], ["Later", 1, leg.canLater]].forEach(([text, by, can]) => {
@@ -315,18 +329,20 @@
     // Stops that aren't showing are placed here, as in a closed group.
     if (!open && between.length) middle._points = between;
 
+    const drawLine = () => applyProgressLineColor(list, [...before, ...points, ...after], before.length,
+      leg.atPlatform, leg.atPlatform && leg.status === "Delayed");
+    // Stops outside their part of the trip stay in a group until it's tapped,
+    // as on the boards.
+    const addGroup = (group) => appendCollapsedGroup(list, group, {
+      forceCollapse: true, onToggle: drawLine, stateKey: groupStateKey(leg.uniqueIdentity, "journey", group),
+    });
+    addGroup(before);
     list.append(endPoint(points[0]), middle);
     if (open) list.append(...between.map(buildCallingPointLi));
     list.append(endPoint(points[points.length - 1]));
+    addGroup(after);
     section.append(head, list);
-    // The line places the train by clock times alone, so without this one for
-    // tomorrow could look like it's on its way.
-    if (leg.upcoming) {
-      const timeless = new Map(points.map((p) => [p, { ...p, liveTime: null }]));
-      list.querySelectorAll("li").forEach((li) => { if (li._points) li._points = li._points.map((p) => timeless.get(p)); });
-      points.splice(0, points.length, ...timeless.values());
-    }
-    applyProgressLineColor(list, points, 0, leg.atPlatform, leg.atPlatform && leg.status === "Delayed");
+    drawLine();
     return section;
   }
 
@@ -350,7 +366,11 @@
   }
 
   function buildChange(change, i) {
-    const row = el("div", `journey-change journey-${change.state}${i ? "" : " journey-first"}`);
+    // The dotted line joins where they get off to where they get on, so it's
+    // left out when other stops are showing in between.
+    const [arriving, leaving] = [latest.legs[i - 1], latest.legs[i]];
+    const apart = i > 0 && ((isOpen(arriving) && arriving.after.length > 0) || (isOpen(leaving) && leaving.before.length > 0));
+    const row = el("div", `journey-change journey-${change.state}${i ? "" : " journey-first"}${apart ? " journey-apart" : ""}`);
     const title = el("div", "journey-title");
     if (change.state === "short" || change.state === "missed") title.innerHTML = WARNING_SVG;
     title.append(el("span", "", changeTitle(change, i)));

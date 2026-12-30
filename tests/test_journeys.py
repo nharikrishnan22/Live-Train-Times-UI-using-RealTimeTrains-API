@@ -142,6 +142,11 @@ class PlanningTests(JourneyTestCase):
         self.assertEqual([p["station"] for p in update["legs"][0]["points"]], ["London Kings Cross", "DON", "York"])
         self.assertEqual((update["legs"][0]["destination"], update["legs"][0]["arrival"]), ("EDB", "17:28"))
 
+    def test_stops_before_and_after_their_part_of_the_trip(self):
+        self.track("KGX", "YRK", "SCA")
+        self.assertEqual([[[p["station"] for p in leg[part]] for part in ("before", "after")] for leg in self.update()["legs"]],
+                         [[[], ["EDB"]], [["Leeds"], []]])
+
     def test_time_between_trains_takes_the_next(self):
         self.track("KGX", "YRK", "SCA", leaving="15:29")
         self.assertEqual(self.times()[0], "15:30")
@@ -387,8 +392,15 @@ class RequestCleaningTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual((wanted["out"], wanted["leaving"]), ([None], at("15:30")))
 
+    def test_up_to_three_changes(self):
+        stations = ["KGX", "YRK", "LDS", "HGT", "SCA"]
+        for n in range(4):
+            wanted, error = self.clean(stations=stations[:n + 2], out=[None] * n, min=[5] * n)
+            self.assertIsNone(error)
+            self.assertEqual(len(wanted["min"]), n)
+
     def test_bad(self):
-        for changes in ({"stations": ["KGX"]}, {"stations": ["KGX", "YRK", "LDS", "SCA"], "out": [None] * 2, "min": [5, 5]},
+        for changes in ({"stations": ["KGX"]}, {"stations": ["KGX", "YRK", "LDS", "HGT", "BRI", "SCA"], "out": [None] * 4, "min": [5] * 4},
                         {"stations": ["KGX", "", "SCA"]}, {"stations": ["KGX", "ZZZ", "SCA"]}, {"out": ["ZZZ"]}, {"out": []},
                         {"min": [""]}, {"min": [0]}, {"min": [999]}, {"leaving": ""}, {"leaving": "25:00"},
                         {"stations": ["KGX", "KGX", "SCA"]}, {"stations": "KGX"}, {"stations": [["KGX"], {}, 3]}):

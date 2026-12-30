@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 
 # The most changes a journey can have. Everything below works with any
 # number, but each one costs more RTT requests.
-MAX_CHANGES = 1
+MAX_CHANGES = 3
 # A leaving time further back than this means tomorrow's; anything closer is
 # a train they may already be on.
 EARLIER_TODAY_HOURS = 4

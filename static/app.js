@@ -707,7 +707,8 @@ function applyProgressLineColor(listEl, points, startIdx, atPlatform = false, la
   requestAnimationFrame(() => {
       const getMinutes = (pt) => {
          if (!pt) return null;
-         const timeStr = pt.liveTime || "";
+         // noClock: its time could be another day's (see journey.js).
+         const timeStr = (!pt.noClock && pt.liveTime) || "";
          const match = timeStr.match(/(\d{2}):(\d{2})/);
          if (match && !timeStr.toLowerCase().includes("delayed") && !timeStr.toLowerCase().includes("cancelled") && !timeStr.toLowerCase().includes("on time")) {
              return parseInt(match[1], 10) * 60 + parseInt(match[2], 10);

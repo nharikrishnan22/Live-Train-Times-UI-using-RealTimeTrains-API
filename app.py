@@ -1964,7 +1964,8 @@ def look_up_leg(option, max_age):
         # It no longer goes between them at all, so it's as good as cancelled.
         return {**option, "cancelled": True, "status": "Cancelled", "expected": "Cancelled", "depLive": option["dep"],
                 "arrLive": option["arr"], "departed": False, "arrived": False, "atPlatform": False,
-                "heldAt": None, "notReportedAt": None, "platform": "—", "platformEstimated": False, "points": []}
+                "heldAt": None, "notReportedAt": None, "platform": "—", "platformEstimated": False,
+                "points": [], "before": [], "after": []}
     here, there = points[start], points[end]
     dep = _clock_time_after(option["dep"], here["time"])
     dep_live = _clock_time_after(dep, here.get("actual") or here.get("liveTime") or here["time"])
@@ -1991,7 +1992,9 @@ def look_up_leg(option, max_age):
             "heldAt": up_the_line["station"] if up_the_line and up_the_line["standing"] else None,
             "notReportedAt": up_the_line["station"] if up_the_line and not up_the_line["standing"] else None,
             "platform": here["platform"], "platformEstimated": here["platformEstimated"],
-            "points": points[start:end + 1]}
+            "points": points[start:end + 1],
+            # Its stops before they get on and after they get off.
+            "before": points[:start], "after": points[end + 1:]}
 
 
 class NoTrainsError(RuntimeError):
@@ -2166,7 +2169,7 @@ class Journey:
             return {
                 **{k: leg[k] for k in ("destination", "operatorCode", "operatorName", "mode", "status", "expected",
                                        "atPlatform", "heldAt", "notReportedAt", "departed", "arrived", "cancelled",
-                                       "timetableOnly", "platform", "platformEstimated", "points")},
+                                       "timetableOnly", "platform", "platformEstimated", "points", "before", "after")},
                 # Its times are still to come, today or another day.
                 "upcoming": leg["depLive"] > datetime.now(),
                 "uniqueIdentity": leg["uid"], "time": clock(leg["dep"]),

@@ -1499,6 +1499,13 @@ body {
   gap: 10px;
 }
 
+.journey-about {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 12px;
+}
+
 .journey-pick {
   display: flex;
   gap: 14px;
@@ -1531,7 +1538,8 @@ body {
   padding: 0 0 14px 54px;
 }
 
-.journey-change.journey-first::before {
+.journey-change.journey-first::before,
+.journey-change.journey-apart::before {
   display: none;
 }
 

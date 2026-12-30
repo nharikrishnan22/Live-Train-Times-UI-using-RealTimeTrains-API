@@ -2,7 +2,7 @@
 
 ![Live departures from London Kings Cross](screenshots/board.png)
 
-A live departures and arrivals board for UK trains. Users can see which train gets there soonest. The boards only show direct trains; the Journey tab tracks a trip with a change. Tap the bell on a train to get desktop alerts when it's delayed or changes platform, or when a faster train turns up. Open the
+A live departures and arrivals board for UK trains. Users can see which train gets there soonest. The boards only show direct trains; the Journey tab tracks a trip with up to three changes. Tap the bell on a train to get desktop alerts when it's delayed or changes platform, or when a faster train turns up. Open the
 mini player to keep your trains floating above your other windows.
 
 ![The mini player floating above other windows](screenshots/pip.png)
@@ -21,7 +21,7 @@ mini player to keep your trains floating above your other windows.
 
 *   **Live Updates:** The board updates on its own as new data comes in, pushed to the browser over Socket.IO.
 *   **Arrivals:** Switch to *Arrivals* to see trains due at a station, from anywhere or from one station you pick.
-*   **Journeys:** Switch to *Journey* to track a trip with a change, or one train by its time. Say where you change and the least time you need. It picks the trains, warns you when a delay makes the change short, and suggests the next train if you'd miss it. The next train can leave from a different station, such as arriving at London Paddington and leaving from London Kings Cross. One bell covers the whole journey.
+*   **Journeys:** Switch to *Journey* to track one train by its time, or add up to three changes. Say where you change and the least time you need (5 minutes unless you change it). It picks the trains, warns you when a delay makes the change short, and suggests the next train if you'd miss it. The next train can leave from a different station, such as arriving at London Paddington and leaving from London Kings Cross. One bell covers the whole journey.
 *   **Recent Searches:** Click into *From* to go back to one of your last three journeys or last three stations, or into *Arriving at* for your last three arrivals stations.
 *   **All Departures:** Leave *To* blank to see every departure from a station, wherever they're going.
 *   **Stops:** Click to expand a train card and see every stop with predicted arrival times.
