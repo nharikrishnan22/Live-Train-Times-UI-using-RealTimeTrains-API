@@ -188,8 +188,10 @@ if __name__ == "__main__":
 
 class BoardRefreshTests(SavingsTestCase):
     def seconds(self, *trains):
-        return app.board_refresh_seconds(list(trains))
+        return app.board_refresh_seconds(list(trains), arrivals=True)
 
+    # On an arrivals board: a departures board's are also timed to land just
+    # after a train is due to leave (see test_looks.py).
     def test_every_minute_and_a_half_while_a_train_is_close(self):
         self.assertEqual(self.seconds(train(1, 14), train(2, 90)), 90)
         self.assertEqual(self.seconds(train(1, -10)), 90)  # overdue

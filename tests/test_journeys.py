@@ -370,13 +370,15 @@ class RequestCountTests(JourneyTestCase):
         for cancelled in (True, False):
             leg["cancelled"] = cancelled
             self.assertIsNone(journeys.leg_refresh_seconds(leg, at("18:28")))
-        self.assertEqual(journeys.leg_refresh_seconds(leg, at("18:27")), 90)
+        self.assertLessEqual(journeys.leg_refresh_seconds(leg, at("18:27")), 90)
 
     def test_less_often_the_further_away(self):
         def every(now, departed=False):
             return journeys.leg_refresh_seconds({"arrived": False, "cancelled": False, "departed": departed, "depLive": at("15:30"),
                                                  "arrLive": at("17:28")}, at(now))
-        self.assertEqual([every(t) for t in ("14:00", "14:45", "15:10", "15:20", "15:35")], [300, 240, 150, 90, 90])
+        for t, most in (("14:00", 300), ("14:45", 240), ("15:10", 150), ("15:20", 90), ("15:35", 90)):
+            # No longer than that, but timed to land just after it leaves.
+            self.assertTrue(most / 2 <= every(t) <= most, t)
         self.assertEqual([every(t, True) for t in ("15:35", "17:20")], [300, 90])
 
 

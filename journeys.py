@@ -7,6 +7,8 @@ Times are naive datetimes in UK time (see local_time)."""
 import re
 from datetime import datetime, timedelta
 
+import looks
+
 # The most changes a journey can have. Everything below works with any
 # number, but each one costs more RTT requests.
 MAX_CHANGES = 3
@@ -148,19 +150,45 @@ def assess(legs, request):
 
 # How often each train is looked up again, by how many minutes away the next
 # thing that matters is: leaving, or once it has left, arriving. (minutes
-# away, seconds), furthest first. One RTT request each time.
+# away, seconds), furthest first. One RTT request each time. For a train still
+# to leave they're spaced so one lands just after it's due to (see looks.py).
 LEG_REFRESHES = ((60, 300), (30, 240), (15, 150), (0, 90))
 # A train RTT never records arriving is given up on this long after it should
 # have. One that's only late isn't: its arrival moves back with it.
 GIVE_UP_MINUTES = 60
 
 
+def _look_times(leg, now):
+    """(usual seconds between look-ups, seconds past when it's due to leave
+    or None if its looks aren't timed around that)."""
+    if leg["cancelled"]:
+        return LEG_REFRESHES[0][1], None
+    # Held somewhere: its times then move along with the clock, so there's no
+    # due time to go by.
+    if leg.get("expected") == "Delayed" and not leg["departed"]:
+        return looks.LATE_SECONDS, None
+    away = minutes_between(now, leg["arrLive"] if leg["departed"] else leg["depLive"])
+    usual = next((seconds for minutes, seconds in LEG_REFRESHES if away >= minutes), LEG_REFRESHES[-1][1])
+    return usual, None if leg["departed"] else (now - leg["depLive"]).total_seconds()
+
+
 def leg_refresh_seconds(leg, now):
-    """Seconds between look-ups for one train, or None once there's nothing
-    more to find out."""
+    """Seconds until one train should be looked up again, or None once
+    there's nothing more to find out."""
     if leg["arrived"] or minutes_between(leg["arrLive"], now) >= GIVE_UP_MINUTES:
         return None
-    if leg["cancelled"]:
-        return LEG_REFRESHES[0][1]
-    away = minutes_between(now, leg["arrLive"] if leg["departed"] else leg["depLive"])
-    return next((seconds for minutes, seconds in LEG_REFRESHES if away >= minutes), LEG_REFRESHES[-1][1])
+    usual, past_due = _look_times(leg, now)
+    return usual if past_due is None else looks.next_refresh(usual, looks.seconds_to_next(past_due))
+
+
+def leg_max_age(leg, now):
+    """How old the last look-up of a train can be, in seconds, before it needs
+    another. A little under the time between them, so it's due when the
+    refresh for it comes round - but one from before its last timed look
+    isn't good enough."""
+    usual, past_due = _look_times(leg, now)
+    if past_due is None:
+        return usual - 5
+    since = looks.seconds_since_last(past_due)
+    spacing = looks.next_refresh(usual, looks.seconds_to_next(past_due)) - 5
+    return spacing if since is None else since

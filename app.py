@@ -32,6 +32,7 @@ from flask_socketio import SocketIO, join_room, leave_room
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 import journeys
+import looks
 
 # Settings come from environment variables; a local .env file (gitignored)
 # fills in any that aren't set, which is how RTT_TOKEN is kept out of git.
@@ -912,15 +913,13 @@ def scheduled_service_destination(unique_identity):
 # --- Checking trains one by one, and their arrivals ---
 # The board query doesn't say where a train has got to, so the next few to
 # leave have their calling points looked up, to catch any held up the line or
-# already gone. Cached so a 90s refresh doesn't re-fetch them every time:
-# 135s means every second refresh (every 3 minutes), well clear of both the
-# first and the third - and every second one at 120s too (every 4 minutes),
-# when the next train is 15 minutes or more away. These lookups are most of
-# what a board costs from RTT's request limits (see REFRESH_SECONDS).
-JOURNEY_CACHE_SECONDS = int(os.getenv("JOURNEY_CACHE_SECONDS", "135"))
-# Trains still FAR_CHECK_MINUTES or more away are checked less often: 315s
-# means every fourth 90s refresh (every 6 minutes), clear of the third and
-# fifth. Nothing up the line matters much yet, and a train that becomes
+# already gone. Cached so refreshes close together don't re-fetch them every
+# time: 170s means about every 3 minutes, however the refreshes between are
+# spaced. These lookups are most of what a board costs from RTT's request
+# limits (see REFRESH_SECONDS).
+JOURNEY_CACHE_SECONDS = int(os.getenv("JOURNEY_CACHE_SECONDS", "170"))
+# Trains still FAR_CHECK_MINUTES or more away are checked less often: about
+# every 6 minutes. Nothing up the line matters much yet, and a train that becomes
 # overdue is checked again straight away (see journey_arrival).
 FAR_CHECK_MINUTES = 20
 FAR_CHECK_CACHE_SECONDS = int(os.getenv("FAR_CHECK_CACHE_SECONDS", "315"))
@@ -1581,18 +1580,24 @@ RATE_LIMIT_MESSAGE = "Too many requests"
 REFRESH_ERROR_MESSAGE = "Live departures temporarily unavailable - retrying..."
 NO_TOKEN_MESSAGE = "RTT_TOKEN is not configured."
 # How often each board is fetched again. RTT allows 100 requests an hour in
-# all; at this rate a board can ask for up to about 130 (40 for the board,
-# 20 for its arrival times, about 70 for checking the first few trains - 20
-# each for ones under FAR_CHECK_MINUTES away, 10 for ones further off, none
-# for ones that start here or are at the platform), plus one for each open
-# calling-points panel on the refreshes without a check of that train.
+# all; at this rate a board can ask for up to about 130 (40 for the board, a
+# few more to land just after departures, 20 for its arrival times, about 70
+# for checking the first few trains - 20 each for ones under FAR_CHECK_MINUTES
+# away, 10 for ones further off, none for ones that start here or are at the
+# platform), plus one for each open calling-points panel on the refreshes
+# without a check of that train.
 REFRESH_SECONDS = 90
+# Landing just after departures (see board_refresh_seconds) can mean going a
+# little quicker than that. A board saves up a refresh this often to spend, so
+# at a busy station it never asks for more than about 42 an hour.
+EARN_REFRESH_SECONDS = 85
+MAX_SAVED_REFRESHES = 4
+# However many are saved up, never closer together than this.
+MIN_REFRESH_SECONDS = 30
 # Less often while the next train is a long way off (see
 # board_refresh_seconds): (minutes away, seconds between refreshes), furthest
-# first. The arrival times and per-train checks then go every second refresh
-# at 120s, and every refresh at 180s and 240s, as their caches
-# (JOURNEY_CACHE_SECONDS) have run out by then.
-SLOWER_REFRESHES = ((60, 240), (30, 180), (15, 120))
+# first.
+BOARD_REFRESHES = ((60, 240), (30, 180), (15, 120), (0, REFRESH_SECONDS))
 # How many different routes can be live at once. Every live route costs RTT
 # requests from the one shared token, so this caps the total however many
 # people are using the site.
@@ -1656,6 +1661,11 @@ class Board:
         self.viewers = set()
         self.idle_since = None
         self.next_refresh = 0.0
+        # Refreshes saved up to spend when trains are due, and when that was
+        # last worked out (see affordable_delay). Starts with some, as a train
+        # may be about to leave when the board is opened.
+        self.saved = float(MAX_SAVED_REFRESHES)
+        self.saved_at = time.monotonic()
         # A viewer started needing arrival times after this refresh decided
         # it didn't need them (see on_needs_arrivals): refresh again at once.
         self.arrivals_asked = False
@@ -1735,7 +1745,7 @@ class Board:
                         self.trains = normalized
                         self.loaded = True
                     self.set_error(None)
-                    usual = board_refresh_seconds(normalized)
+                    usual = board_refresh_seconds(normalized, bool(self.route.get("arrivals")))
                 except Exception as exc:
                     log.warning("[route %s] RTT refresh error: %s", name, exc)
                     with self.lock:
@@ -1747,7 +1757,7 @@ class Board:
             if took > SLOW_REFRESH_SECONDS:
                 log.warning("[route %s] refresh took %.0fs", name, took)
             with self.lock:
-                self.next_refresh = time.monotonic() + next_refresh_delay(rate_limited, usual)
+                self.next_refresh = time.monotonic() + next_refresh_delay(rate_limited, self.affordable_delay(usual))
                 # Once only, so a refresh that keeps failing isn't retried
                 # straight away again and again.
                 if self.arrivals_asked and not rate_limited:
@@ -1760,6 +1770,17 @@ class Board:
                 if generation == self.refresh_generation:
                     self.refresh_started = None
                     self.last_refreshed = time.monotonic()
+
+    def affordable_delay(self, wanted):
+        """Counts the refresh just made, and returns the seconds until the
+        next: wanted, or longer if that would be more often than every
+        EARN_REFRESH_SECONDS on average."""
+        now = time.monotonic()
+        with self.lock:
+            earned = (now - self.saved_at) / EARN_REFRESH_SECONDS
+            self.saved = max(0.0, min(MAX_SAVED_REFRESHES, self.saved + earned) - 1)
+            self.saved_at = now
+            return max(wanted, MIN_REFRESH_SECONDS, (1 - self.saved) * EARN_REFRESH_SECONDS)
 
     def refreshing(self, now=None):
         """A refresh is in progress and not yet considered stuck."""
@@ -1844,23 +1865,23 @@ def unwatch(sid):
                 board.idle_since = time.monotonic()
 
 
-def board_refresh_seconds(train_list):
-    """The usual seconds between refreshes for a board showing train_list:
-    REFRESH_SECONDS, or longer while the next train to leave (or arrive, on
-    an arrivals board) is far enough off (SLOWER_REFRESHES). Cancelled trains
-    and ones that have arrived don't count; one that's overdue is due now.
-    A board with no trains coming refreshes least often."""
-    upcoming = [train["_scheduled_dt"] + timedelta(minutes=train.get("_delay_minutes") or 0)
-                for train in train_list or []
-                if train.get("status") not in ("Cancelled", ARRIVED) and train.get("_scheduled_dt")]
-    if not upcoming:
-        return SLOWER_REFRESHES[0][1]
-    next_dt = min(upcoming)
-    minutes_away = (next_dt - _comparable_now(next_dt, _board_now())).total_seconds() / 60
-    for minutes, seconds in SLOWER_REFRESHES:
-        if minutes_away >= minutes:
-            return seconds
-    return REFRESH_SECONDS
+def board_refresh_seconds(train_list, arrivals=False):
+    """The seconds until a board showing train_list should next refresh,
+    going by how far off the next train is (BOARD_REFRESHES). On a departures
+    board they're spaced so one lands just after the next train is due to
+    leave (see looks.py). Cancelled trains and ones that have arrived don't
+    count. A timetable-only bus is never recorded leaving, so it only needs
+    taking off once its minute is over."""
+    usual, look = BOARD_REFRESHES[0][1], math.inf
+    for train in train_list or []:
+        if train.get("status") in ("Cancelled", ARRIVED) or not train.get("_scheduled_dt"):
+            continue
+        due = train["_scheduled_dt"] + timedelta(minutes=train.get("_delay_minutes") or 0)
+        past_due = (_comparable_now(due, _board_now()) - due).total_seconds()
+        usual = min(usual, next((s for m, s in BOARD_REFRESHES if -past_due >= m * 60), REFRESH_SECONDS))
+        if not arrivals:
+            look = min(look, max(1, 61 - past_due) if train.get("timetableOnly") else looks.seconds_to_next(past_due))
+    return looks.next_refresh(usual, look)
 
 
 def next_refresh_delay(rate_limited, usual=REFRESH_SECONDS):
@@ -2106,10 +2127,8 @@ class Journey:
             self.picks = []
             return
         now = datetime.now()
-        # A little under the time between look-ups, so each one is due when
-        # the refresh for it comes round.
-        self.legs = [leg if (every := journeys.leg_refresh_seconds(leg, now)) is None
-                     else look_up_leg(leg, every - 5) for leg in self.legs]
+        self.legs = [leg if journeys.leg_refresh_seconds(leg, now) is None
+                     else look_up_leg(leg, journeys.leg_max_age(leg, now)) for leg in self.legs]
 
     def _change(self, i, by):
         if not self.legs:
@@ -2157,9 +2176,9 @@ class Journey:
 
     def _wait(self):
         now = datetime.now()
-        waits = [w for w in (journeys.leg_refresh_seconds(leg, now) for leg in self.legs) if w]
+        waits = [w for w in (journeys.leg_refresh_seconds(leg, now) for leg in self.legs) if w is not None]
         # All there: nothing left to look up.
-        return next_refresh_delay(False, min(waits)) if waits else math.inf
+        return next_refresh_delay(False, max(1, min(waits))) if waits else math.inf
 
     def payload(self):
         def clock(dt):
